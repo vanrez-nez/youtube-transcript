@@ -1,0 +1,16 @@
+{
+  "channels": [
+    {
+      "identifier": "@mkbhd",
+      "limit": 10
+    },
+    {
+      "identifier": "@ThePrimeagen",
+      "limit": 25
+    },
+    {
+      "identifier": "UCxxxxxxxxxxxxxxxxxxxxxx",
+      "limit": 15
+    }
+  ]
+}
