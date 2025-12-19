@@ -8,6 +8,8 @@ pub struct EnhancedTranscript {
     pub video_id: String,
     pub title: String,
     pub channel: String,
+    pub upload_date: Option<String>,
+    pub cached_at: Option<i64>,
     pub text: String,
     pub lines: Vec<String>,
     pub search_matches: Vec<LineMatch>,
@@ -23,13 +25,21 @@ pub struct LineMatch {
 
 #[allow(dead_code)] // Some methods planned for search phase
 impl EnhancedTranscript {
-    pub fn new(video_id: String, title: String, channel: String, text: String) -> Self {
+    pub fn new(
+        video_id: String,
+        title: String,
+        channel: String,
+        text: String,
+        upload_date: Option<String>,
+    ) -> Self {
         let lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
 
         Self {
             video_id,
             title,
             channel,
+            upload_date,
+            cached_at: None,
             text,
             lines,
             search_matches: Vec::new(),

@@ -12,5 +12,27 @@
       "identifier": "UCxxxxxxxxxxxxxxxxxxxxxx",
       "limit": 15
     }
-  ]
+  ],
+  "llm": {
+    "enabled": true,
+    "default_provider": "groq",
+    "openai": {
+      "model": "gpt-4o",
+      "max_tokens": 2000,
+      "temperature": 0.3,
+      "template": "digest.md"
+    },
+    "claude": {
+      "model": "claude-3-5-haiku-20241022",
+      "max_tokens": 2000,
+      "temperature": 0.3,
+      "template": "digest.md"
+    },
+    "groq": {
+      "model": "llama-3.3-70b-versatile",
+      "max_tokens": 2000,
+      "temperature": 0.3,
+      "template": "digest.md"
+    }
+  }
 }

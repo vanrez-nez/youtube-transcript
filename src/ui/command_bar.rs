@@ -85,6 +85,36 @@ pub fn render_main_content(f: &mut Frame, area: Rect, _error: Option<&str>) {
             ),
             Span::raw("                Batch fetch from config.json"),
         ]),
+        Line::from(vec![
+            Span::styled(
+                "/digest",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" all|interactive|force"),
+            Span::raw("  Digest transcripts (uses llm config)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "/summary",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" [YYYY-MM-DD]"),
+            Span::raw("    Generate daily entity summary"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "/generate",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" daily|all [date]"),
+            Span::raw("  Generate HTML reports"),
+        ]),
         Line::from(""),
         Line::from(vec![Span::styled(
             "Examples:",
@@ -176,6 +206,40 @@ pub fn render_help(f: &mut Frame, area: Rect) {
         Line::from("      { \"identifier\": \"@mkbhd\", \"limit\": 10 },"),
         Line::from("      { \"identifier\": \"@ThePrimeagen\", \"limit\": 25 }"),
         Line::from("    ] }"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "/digest <all|interactive|force>",
+            Style::default().fg(Color::Green),
+        )]),
+        Line::from("  Generate LLM digests for cached transcripts"),
+        Line::from("  - all: Process all pending transcripts (not yet digested)"),
+        Line::from("  - interactive: Select transcripts to digest (pending only)"),
+        Line::from("  - force: Select ANY transcript to re-digest (including successful)"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "/summary [YYYY-MM-DD]",
+            Style::default().fg(Color::Green),
+        )]),
+        Line::from("  Generate daily entity summary from digests"),
+        Line::from("  - If no date provided, uses today"),
+        Line::from("  - Aggregates extracted entities by mention count"),
+        Line::from("  - Shows sentiment analysis and context"),
+        Line::from("  Examples:"),
+        Line::from("    /summary"),
+        Line::from("    /summary 2025-01-15"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "/generate <daily|all> [date]",
+            Style::default().fg(Color::Green),
+        )]),
+        Line::from("  Generate HTML reports in ./reports/ directory"),
+        Line::from("  - daily [YYYY-MM-DD]: Single day report (default: today)"),
+        Line::from("  - all: Generate reports for all available dates"),
+        Line::from("  Reports include entity summary and full digests"),
+        Line::from("  Examples:"),
+        Line::from("    /generate daily"),
+        Line::from("    /generate daily 2025-12-18"),
+        Line::from("    /generate all"),
         Line::from(""),
         Line::from(vec![Span::styled(
             "KEYBINDINGS",

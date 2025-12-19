@@ -31,6 +31,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState) {
         AppState::ListCache { .. } => "[↑/↓: Navigate] [Esc: Back] [q: Quit]",
         AppState::BatchProcessing { .. } => "[Processing... Please wait] [q: Quit]",
         AppState::BatchCompleted { .. } => "[Enter/Esc: Continue] [q: Quit]",
+        AppState::DigestConfirm { .. } => "[Enter: Start] [Esc: Cancel] [q: Quit]",
+        AppState::DigestSelection { .. } => {
+            "[↑/↓: Navigate] [Space: Toggle] [Enter: Start] [Esc: Cancel] [q: Quit]"
+        }
+        AppState::DigestProcessing { .. } => "[Processing digests... Please wait] [q: Quit]",
+        AppState::SummaryView { .. } => "[Esc: Back] [q: Quit]",
     };
 
     let paragraph =

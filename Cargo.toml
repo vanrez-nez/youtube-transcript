@@ -35,5 +35,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 tracing-appender = "0.2"
 
+# Random number generation (for testing)
+rand = "0.8"
+chrono = "0.4.42"
+
+# Markdown to HTML conversion
+pulldown-cmark = "0.9"
+
 # CLI fallback (commented out for now, can be re-enabled for feature flag)
 # clap = { version = "4.5", features = ["derive"] }

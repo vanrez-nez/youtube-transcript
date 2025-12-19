@@ -1,10 +1,30 @@
-// YouTube search service using official YouTube Data API v3
-// Requires API key from Google Cloud Console
-
 use crate::models::search::SearchResult;
+use crate::utils::text::strip_emoticons;
 use anyhow::Result;
 use serde::Deserialize;
+use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
+
+/// Helper function to save API responses to JSON files for debugging
+fn save_response_to_file(endpoint_type: &str, identifier: &str, json_text: &str) {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let output_dir = PathBuf::from("./req-outputs");
+    if let Err(e) = fs::create_dir_all(&output_dir) {
+        warn!("Failed to create req-outputs directory: {}", e);
+        return;
+    }
+
+    let filename = format!("{}-{}.json", endpoint_type, identifier);
+    let filepath = output_dir.join(filename);
+
+    if let Err(e) = fs::write(&filepath, json_text) {
+        warn!("Failed to write response to {}: {}", filepath.display(), e);
+    } else {
+        debug!("Saved API response to {}", filepath.display());
+    }
+}
 
 pub struct YouTubeService {
     client: reqwest::Client,
@@ -45,7 +65,6 @@ struct VideoDetailsResponse {
 
 #[derive(Debug, Deserialize)]
 struct VideoDetailsItem {
-    #[allow(dead_code)]
     id: String,
     #[serde(rename = "contentDetails")]
     content_details: ContentDetails,
@@ -92,6 +111,67 @@ struct ChannelIdItem {
     id: String,
 }
 
+// Channel uploads playlist response
+#[derive(Debug, Deserialize)]
+struct ChannelContentDetailsResponse {
+    items: Vec<ChannelContentDetailsItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelContentDetailsItem {
+    #[serde(rename = "contentDetails")]
+    content_details: ChannelContentDetails,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelContentDetails {
+    #[serde(rename = "relatedPlaylists")]
+    related_playlists: RelatedPlaylists,
+}
+
+#[derive(Debug, Deserialize)]
+struct RelatedPlaylists {
+    uploads: String,
+}
+
+// Playlist items response (used to reliably fetch uploads)
+#[derive(Debug, Deserialize)]
+struct PlaylistItemsResponse {
+    items: Vec<PlaylistItem>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
+    #[serde(rename = "pageInfo")]
+    page_info: Option<PageInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistItem {
+    snippet: PlaylistItemSnippet,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistItemSnippet {
+    title: String,
+    #[serde(rename = "channelTitle")]
+    channel_title: String,
+    #[serde(rename = "publishedAt")]
+    published_at: String,
+    #[serde(rename = "resourceId")]
+    resource_id: PlaylistItemResourceId,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistItemResourceId {
+    #[serde(rename = "videoId")]
+    video_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PageInfo {
+    #[serde(rename = "totalResults")]
+    total_results: Option<u32>,
+}
+
 impl YouTubeService {
     pub fn new() -> Result<Self> {
         // Load .env file if it exists
@@ -131,13 +211,19 @@ impl YouTubeService {
             self.api_key
         );
 
-        let search_response: YouTubeSearchResponse = self
+        let response_text = self
             .client
             .get(&search_url)
             .send()
             .await?
-            .json()
-            .await
+            .text()
+            .await?;
+
+        // Save response to file for debugging
+        let safe_query = query.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        save_response_to_file("search", &safe_query, &response_text);
+
+        let search_response: YouTubeSearchResponse = serde_json::from_str(&response_text)
             .map_err(|e| anyhow::anyhow!("Failed to parse search response: {}", e))?;
 
         if search_response.items.is_empty() {
@@ -160,13 +246,20 @@ impl YouTubeService {
             self.api_key
         );
 
-        let details_response: VideoDetailsResponse = self
+        let response_text = self
             .client
             .get(&details_url)
             .send()
             .await?
-            .json()
-            .await
+            .text()
+            .await?;
+
+        // Save response to file for debugging
+        let safe_query = query.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        let identifier = format!("{}-details", safe_query);
+        save_response_to_file("videos", &identifier, &response_text);
+
+        let details_response: VideoDetailsResponse = serde_json::from_str(&response_text)
             .map_err(|e| anyhow::anyhow!("Failed to parse video details: {}", e))?;
 
         debug!("Got details for {} videos", details_response.items.len());
@@ -188,8 +281,8 @@ impl YouTubeService {
 
             results.push(SearchResult {
                 video_id: search_item.id.video_id.clone(),
-                title: search_item.snippet.title.clone(),
-                channel: search_item.snippet.channel_title.clone(),
+                title: strip_emoticons(&search_item.snippet.title),
+                channel: strip_emoticons(&search_item.snippet.channel_title),
                 duration,
                 view_count,
                 published_date: format_published_date(&search_item.snippet.published_at),
@@ -213,13 +306,18 @@ impl YouTubeService {
             channel_id, self.api_key
         );
 
-        let response: ChannelResponse = self
+        let response_text = self
             .client
             .get(&url)
             .send()
             .await?
-            .json()
-            .await
+            .text()
+            .await?;
+
+        // Save response to file for debugging
+        save_response_to_file("channels", &channel_id, &response_text);
+
+        let response: ChannelResponse = serde_json::from_str(&response_text)
             .map_err(|e| anyhow::anyhow!("Failed to parse channel response: {}", e))?;
 
         if response.items.is_empty() {
@@ -227,7 +325,7 @@ impl YouTubeService {
         }
 
         let item = &response.items[0];
-        Ok((channel_id, item.snippet.title.clone()))
+        Ok((channel_id, strip_emoticons(&item.snippet.title)))
     }
 
     /// Extract channel ID from various input formats
@@ -320,6 +418,9 @@ impl YouTubeService {
         let response_text = http_response.text().await?;
         debug!("Response body length: {} bytes", response_text.len());
 
+        // Save response to file for debugging
+        save_response_to_file("channels-handle", handle, &response_text);
+
         let response: ChannelIdResponse = serde_json::from_str(&response_text).map_err(|e| {
             error!(
                 "Failed to parse channel ID response: {} | Body: {}",
@@ -348,13 +449,18 @@ impl YouTubeService {
             self.api_key
         );
 
-        let response: ChannelIdResponse = self
+        let response_text = self
             .client
             .get(&url)
             .send()
             .await?
-            .json()
-            .await
+            .text()
+            .await?;
+
+        // Save response to file for debugging
+        save_response_to_file("channels-username", username, &response_text);
+
+        let response: ChannelIdResponse = serde_json::from_str(&response_text)
             .map_err(|e| anyhow::anyhow!("Failed to parse channel ID response: {}", e))?;
 
         response
@@ -375,103 +481,243 @@ impl YouTubeService {
             max_results, channel_id
         );
 
-        // Search for videos from this channel, ordered by date
-        let search_url = format!(
-            "https://www.googleapis.com/youtube/v3/search?part=snippet&channelId={}&type=video&order=date&maxResults={}&key={}",
-            channel_id,
-            max_results,
-            self.api_key
-        );
+        // Get uploads playlist ID (reliable source of all uploads)
+        let uploads_playlist_id = self.get_uploads_playlist_id(channel_id).await?;
 
-        let search_response: YouTubeSearchResponse = self
-            .client
-            .get(&search_url)
-            .send()
-            .await?
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse search response: {}", e))?;
+        let mut playlist_items = Vec::new();
+        let mut page_token: Option<String> = None;
+        // Over-fetch so we can drop shorts but still satisfy requested video count
+        let desired_fetch = (max_results * 3).max(max_results);
 
-        if search_response.items.is_empty() {
-            return Ok(Vec::new());
+        while playlist_items.len() < desired_fetch {
+            let batch_size = (desired_fetch - playlist_items.len()).min(50);
+            let mut url = format!(
+                "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId={}&maxResults={}&key={}",
+                uploads_playlist_id, batch_size, self.api_key
+            );
+
+            if let Some(token) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(token);
+            }
+
+            let response_text = self
+                .client
+                .get(&url)
+                .send()
+                .await?
+                .text()
+                .await?;
+
+            // Save response to file for debugging
+            let page_num = if page_token.is_some() { playlist_items.len() / 50 + 1 } else { 1 };
+            let identifier = format!("{}-page{}", uploads_playlist_id, page_num);
+            save_response_to_file("playlistItems", &identifier, &response_text);
+
+            let response: PlaylistItemsResponse = serde_json::from_str(&response_text)
+                .map_err(|e| anyhow::anyhow!("Failed to parse playlist items response: {}", e))?;
+
+            if response.items.is_empty() {
+                info!(
+                    "No playlist items returned for channel {} (collected {})",
+                    channel_id,
+                    playlist_items.len()
+                );
+                break;
+            }
+
+            if let Some(page_info) = &response.page_info {
+                if let Some(total) = page_info.total_results {
+                    debug!(
+                        "Playlist page returned {} items ({} total available)",
+                        response.items.len(),
+                        total
+                    );
+                }
+            }
+
+            playlist_items.extend(response.items);
+
+            if let Some(next) = response.next_page_token {
+                page_token = Some(next);
+            } else {
+                break;
+            }
         }
 
-        info!(
-            "YouTube API returned {} videos (requested {})",
-            search_response.items.len(),
-            max_results
-        );
+        // If we still have fewer items than requested and more pages are available, keep pulling until we run out
+        while playlist_items.len() < max_results {
+            let batch_size = 50;
+            let mut url = format!(
+                "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId={}&maxResults={}&key={}",
+                uploads_playlist_id, batch_size, self.api_key
+            );
 
-        // Get video IDs for details request (reuse existing pattern)
-        let video_ids: Vec<String> = search_response
-            .items
-            .iter()
-            .map(|item| item.id.video_id.clone())
-            .collect();
+            if let Some(token) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(token);
+            } else {
+                break;
+            }
 
-        // Get video details (duration, views) - reuse existing code
-        let details_url = format!(
-            "https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id={}&key={}",
-            video_ids.join(","),
-            self.api_key
-        );
+            let response_text = self
+                .client
+                .get(&url)
+                .send()
+                .await?
+                .text()
+                .await?;
 
-        let details_response: VideoDetailsResponse = self
-            .client
-            .get(&details_url)
-            .send()
-            .await?
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to parse video details: {}", e))?;
+            // Save response to file for debugging (continuation loop)
+            let page_num = playlist_items.len() / 50 + 1;
+            let identifier = format!("{}-page{}-cont", uploads_playlist_id, page_num);
+            save_response_to_file("playlistItems", &identifier, &response_text);
 
-        info!(
-            "Got video details: {} items returned",
-            details_response.items.len()
-        );
+            let response: PlaylistItemsResponse = serde_json::from_str(&response_text)
+                .map_err(|e| anyhow::anyhow!("Failed to parse playlist items response: {}", e))?;
 
-        // Check for mismatch between search results and details
-        if search_response.items.len() != details_response.items.len() {
+            if response.items.is_empty() {
+                break;
+            }
+
+            playlist_items.extend(response.items);
+            page_token = response.next_page_token;
+
+            if page_token.is_none() {
+                break;
+            }
+        }
+
+        if playlist_items.len() > max_results {
+            playlist_items.truncate(max_results);
+        }
+
+        if playlist_items.len() < max_results {
             warn!(
-                "Mismatch: search returned {} videos but details returned {} videos",
-                search_response.items.len(),
-                details_response.items.len()
+                "Only fetched {} of {} requested videos from channel {}",
+                playlist_items.len(),
+                max_results,
+                channel_id
             );
         }
 
-        // Combine results (same as existing search method)
-        let mut results = Vec::new();
-
-        for (search_item, details_item) in search_response
-            .items
+        // Collect video IDs in chronological order (newest first)
+        let video_ids: Vec<String> = playlist_items
             .iter()
-            .zip(details_response.items.iter())
-        {
-            let duration = parse_iso8601_duration(&details_item.content_details.duration);
-            let view_count = details_item
-                .statistics
-                .view_count
-                .parse::<u64>()
-                .unwrap_or(0);
+            .map(|item| item.snippet.resource_id.video_id.clone())
+            .collect();
 
-            results.push(SearchResult {
-                video_id: search_item.id.video_id.clone(),
-                title: search_item.snippet.title.clone(),
-                channel: search_item.snippet.channel_title.clone(),
-                duration,
-                view_count,
-                published_date: format_published_date(&search_item.snippet.published_at),
-            });
+        // Fetch video details in chunks of 50 to respect API limits
+        let mut details_map: HashMap<String, VideoDetailsItem> = HashMap::new();
+        for (chunk_idx, chunk) in video_ids.chunks(50).enumerate() {
+            let details_url = format!(
+                "https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id={}&key={}",
+                chunk.join(","),
+                self.api_key
+            );
+
+            let response_text = self
+                .client
+                .get(&details_url)
+                .send()
+                .await?
+                .text()
+                .await?;
+
+            // Save response to file for debugging (use first video ID + chunk index)
+            let identifier = format!("{}-chunk{}", chunk.first().unwrap_or(&String::from("unknown")), chunk_idx);
+            save_response_to_file("videos", &identifier, &response_text);
+
+            let details_response: VideoDetailsResponse = serde_json::from_str(&response_text)
+                .map_err(|e| anyhow::anyhow!("Failed to parse video details: {}", e))?;
+
+            for item in details_response.items {
+                details_map.insert(item.id.clone(), item);
+            }
         }
 
         info!(
-            "Successfully created {} SearchResults from {} search results and {} details",
-            results.len(),
-            search_response.items.len(),
-            details_response.items.len()
+            "Got video details for {} of {} playlist items",
+            details_map.len(),
+            playlist_items.len()
+        );
+
+        // Combine results, preserving playlist order
+        let mut results = Vec::new();
+        for item in playlist_items.iter() {
+            let video_id = &item.snippet.resource_id.video_id;
+            let (duration, view_count) = if let Some(details) = details_map.get(video_id) {
+                (
+                    parse_iso8601_duration(&details.content_details.duration),
+                    details.statistics.view_count.parse::<u64>().unwrap_or(0),
+                )
+            } else {
+                warn!("Missing video details for video {}", video_id);
+                (0, 0)
+            };
+
+            // Skip shorts (heuristic: duration < 60s)
+            if duration < 60 {
+                debug!("Skipping short video {} (duration {}s)", video_id, duration);
+                continue;
+            }
+
+            results.push(SearchResult {
+                video_id: video_id.clone(),
+                title: strip_emoticons(&item.snippet.title),
+                channel: strip_emoticons(&item.snippet.channel_title),
+                duration,
+                view_count,
+                published_date: format_published_date(&item.snippet.published_at),
+            });
+        }
+
+        if results.len() > max_results {
+            results.truncate(max_results);
+        }
+
+        info!(
+            "Successfully created {} SearchResults from uploads playlist (shorts skipped)",
+            results.len()
         );
 
         Ok(results)
+    }
+
+    async fn get_uploads_playlist_id(&self, channel_id: &str) -> Result<String> {
+        let url = format!(
+            "https://www.googleapis.com/youtube/v3/channels?part=contentDetails&id={}&key={}",
+            channel_id, self.api_key
+        );
+
+        let response_text = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        // Save response to file for debugging
+        save_response_to_file("channels-contentDetails", channel_id, &response_text);
+
+        let response: ChannelContentDetailsResponse = serde_json::from_str(&response_text)
+            .map_err(|e| anyhow::anyhow!("Failed to parse channel uploads response: {}", e))?;
+
+        let uploads_id = response
+            .items
+            .first()
+            .map(|item| item.content_details.related_playlists.uploads.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Uploads playlist not found for channel {}", channel_id)
+            })?;
+
+        debug!(
+            "Uploads playlist for channel {} resolved to {}",
+            channel_id, uploads_id
+        );
+
+        Ok(uploads_id)
     }
 }
 

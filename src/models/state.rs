@@ -21,6 +21,36 @@ pub struct ChannelProgress {
     pub status: ChannelStatus,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DigestStatus {
+    NotAttempted,    // No digest record exists
+    Pending,         // Digest created but not processed
+    Processing,      // Currently being processed
+    Success,         // Successfully completed
+    Failed,          // Failed, can retry
+    RateLimited,     // Hit rate limit, needs retry with delay
+}
+
+#[derive(Debug, Clone)]
+pub struct DigestCandidate {
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    #[allow(dead_code)]
+    pub cached_at: i64,
+    pub status: DigestStatus,
+    #[allow(dead_code)]
+    pub error_message: Option<String>,
+    pub retry_count: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestMode {
+    All,
+    #[allow(dead_code)]
+    Interactive,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Some variants/fields planned for future phases
 pub enum AppState {
@@ -84,5 +114,25 @@ pub enum AppState {
     BatchCompleted {
         channels: Vec<ChannelProgress>,
         total_transcripts: usize,
+    },
+    DigestConfirm {
+        count: usize,
+        mode: DigestMode,
+        ids: Vec<String>,
+    },
+    DigestSelection {
+        items: Vec<DigestCandidate>,
+        list_state: ListState,
+        selected: HashSet<usize>,
+    },
+    DigestProcessing {
+        total: usize,
+        current: usize,
+        current_video_id: String,
+        current_title: String,
+    },
+    SummaryView {
+        date: String,
+        summary: String,
     },
 }

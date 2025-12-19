@@ -10,6 +10,7 @@ mod logging;
 mod models;
 mod services;
 mod ui;
+mod utils;
 
 use anyhow::Result;
 use app::{Action, App, UpdateResult};
@@ -25,6 +26,9 @@ use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Load environment variables from .env file
+    dotenv::dotenv().ok();
+
     // Initialize logging (keep guard alive for lifetime of program)
     let _log_guard = logging::init()?;
 
@@ -71,7 +75,14 @@ async fn run_app<B: ratatui::backend::Backend>(
         }
 
         // Process messages
+        let mut should_redraw = false;
         while let Ok(msg) = rx.try_recv() {
+            // Check if this is a progress update that needs immediate redraw
+            let is_progress_msg = matches!(
+                msg,
+                app::Message::DigestProgress { .. } | app::Message::BatchChannelUpdate { .. }
+            );
+
             match app.update(msg) {
                 UpdateResult::Continue => {}
                 UpdateResult::Action(action) => {
@@ -81,6 +92,17 @@ async fn run_app<B: ratatui::backend::Backend>(
                     return Ok(());
                 }
             }
+
+            // If this was a progress message, redraw immediately to show progress
+            if is_progress_msg {
+                should_redraw = true;
+                break; // Exit message processing loop to trigger redraw
+            }
+        }
+
+        // Force immediate redraw for progress updates
+        if should_redraw {
+            continue;
         }
     }
 }
@@ -237,7 +259,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     }
                 }
             }
-            Action::FetchAllTranscripts(video_ids) => {
+            Action::FetchAllTranscripts(video_items) => {
                 let service = match services::transcript::TranscriptService::new() {
                     Ok(s) => s,
                     Err(e) => {
@@ -255,7 +277,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                 let tx_clone = tx.clone();
 
                 let transcripts = service
-                    .fetch_all_transcripts(video_ids, &languages, move |current, total| {
+                    .fetch_all_transcripts(video_items, &languages, move |current, total| {
                         let _ = tx_clone.try_send(app::Message::UpdateProgress(current, total));
                     })
                     .await;
@@ -399,14 +421,16 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         continue;
                     }
 
-                    let video_ids: Vec<String> =
-                        videos.iter().map(|v| v.video_id.clone()).collect();
+                    let video_items: Vec<(String, Option<String>)> = videos
+                        .iter()
+                        .map(|v| (v.video_id.clone(), Some(v.published_date.clone())))
+                        .collect();
 
                     // Fetch transcripts with progress
                     let languages = vec!["en".to_string()];
                     let tx_clone = tx.clone();
                     let transcripts = transcript_service
-                        .fetch_all_transcripts(video_ids, &languages, move |current, total| {
+                        .fetch_all_transcripts(video_items, &languages, move |current, total| {
                             let _ = tx_clone.try_send(app::Message::BatchChannelUpdate {
                                 index,
                                 status: ChannelStatus::FetchingTranscripts { current, total },
@@ -441,6 +465,629 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                 .await
                 .ok();
             }
+            Action::LoadDigestCandidates { mode } => {
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                let items = match mode {
+                    commands::DigestMode::All => cache_service.list_pending_transcripts(),
+                    commands::DigestMode::Interactive => cache_service.list_recent_transcripts(50),
+                    commands::DigestMode::Force => cache_service.list_all_transcripts(),
+                };
+
+                match items {
+                    Ok(list) => {
+                        let _ = tx
+                            .send(app::Message::DigestCandidatesLoaded { mode, items: list })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to load transcripts: {}",
+                                e
+                            )))
+                            .await;
+                    }
+                }
+            }
+            Action::StartDigest {
+                mode: _,
+                selected_ids,
+            } => {
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Initialize LLM service
+                let llm_service = match services::llm::LLMService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize LLM service: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Load config
+                let config = match crate::config::Config::load() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to load config: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                let total = selected_ids.len();
+                for (idx, video_id) in selected_ids.iter().enumerate() {
+                    // Fetch transcript
+                    let transcript = match cache_service.get(video_id).await {
+                        Ok(Some(t)) => t,
+                        Ok(None) => {
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "Transcript not found: {}",
+                                    video_id
+                                )))
+                                .await;
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "Failed to load transcript {}: {}",
+                                    video_id, e
+                                )))
+                                .await;
+                            continue;
+                        }
+                    };
+
+                    // Send progress update with current transcript info
+                    let _ = tx
+                        .send(app::Message::DigestProgress {
+                            current: idx + 1,
+                            total,
+                            video_id: video_id.clone(),
+                            title: transcript.title.clone(),
+                        })
+                        .await;
+
+                    // Determine which provider to use
+                    let default_provider = config.llm.default_provider.to_lowercase();
+                    let (provider_name, provider_config) = if default_provider == "openai" {
+                        ("openai", &config.llm.openai)
+                    } else if default_provider == "claude" {
+                        ("claude", &config.llm.claude)
+                    } else if default_provider == "groq" {
+                        ("groq", &config.llm.groq)
+                    } else {
+                        // Default to groq if unknown
+                        ("groq", &config.llm.groq)
+                    };
+
+                    // Load template file
+                    let template_path = format!("templates/{}", provider_config.template);
+                    let template_content = match std::fs::read_to_string(&template_path) {
+                        Ok(content) => content,
+                        Err(e) => {
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "Failed to read template {}: {}",
+                                    template_path, e
+                                )))
+                                .await;
+                            continue;
+                        }
+                    };
+
+                    // Set status to 'processing' before LLM call
+                    let prompt_filename = &provider_config.template;
+                    let _ = cache_service.update_digest_status(
+                        video_id,
+                        "processing",
+                        None,
+                        None,
+                        Some(provider_name),
+                        Some(prompt_filename),
+                    );
+
+                    // Generate digest using LLM
+                    match llm_service
+                        .generate_digest(
+                            provider_name,
+                            &provider_config.model,
+                            provider_config.max_tokens,
+                            provider_config.temperature,
+                            &template_content,
+                            &transcript.text,
+                        )
+                        .await
+                    {
+                        Ok(response) => {
+                            // Success - store response with 'success' status
+                            let _ = cache_service.update_digest_status(
+                                video_id,
+                                "success",
+                                Some(&response),
+                                None,
+                                Some(provider_name),
+                                Some(prompt_filename),
+                            );
+
+                            // Spawn entity extraction (async, non-blocking)
+                            let cache_clone = cache_service.clone();
+                            let response_clone = response.clone();
+                            let video_id_clone = video_id.clone();
+
+                            tokio::spawn(async move {
+                                if let Err(e) = extract_entities_from_digest(
+                                    cache_clone,
+                                    video_id_clone,
+                                    response_clone,
+                                )
+                                .await
+                                {
+                                    tracing::warn!("Entity extraction task failed: {}", e);
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            // Determine if this is a rate limit error
+                            let error_str = e.to_string();
+                            let status = if error_str.contains("rate limit") || error_str.contains("429") {
+                                "rate_limited"
+                            } else {
+                                "failed"
+                            };
+
+                            // Store error status
+                            let _ = cache_service.update_digest_status(
+                                video_id,
+                                status,
+                                None,
+                                Some(&error_str),
+                                Some(provider_name),
+                                Some(prompt_filename),
+                            );
+
+                            // Increment retry count
+                            let _ = cache_service.increment_retry_count(video_id);
+
+                            // Send error to UI
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "LLM {} failed for {}: {}",
+                                    provider_name, video_id, e
+                                )))
+                                .await;
+                        }
+                    };
+                }
+
+                let _ = tx.send(app::Message::DigestComplete(total)).await;
+            }
+            Action::GenerateDailySummary { date } => {
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Check if summary already exists and is fresh
+                match cache_service.get_daily_summary(&date) {
+                    Ok(Some((summary_text, last_updated))) => {
+                        // Check if there are new digests since last update
+                        match cache_service.count_digests_since(&date, last_updated) {
+                            Ok(new_count) if new_count == 0 => {
+                                // Summary is fresh, return it
+                                let _ = tx
+                                    .send(app::Message::SummaryLoaded {
+                                        date: date.clone(),
+                                        summary: summary_text,
+                                    })
+                                    .await;
+                                return;
+                            }
+                            _ => {
+                                // New digests exist or error checking, regenerate
+                            }
+                        }
+                    }
+                    _ => {
+                        // No summary exists or error, generate new one
+                    }
+                }
+
+                // Get all entities for the date
+                let entities = match cache_service.get_entities_for_date(&date) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to get entities for {}: {}",
+                                date, e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                if entities.is_empty() {
+                    let _ = tx
+                        .send(app::Message::Error(format!(
+                            "No entities found for {}. Run /digest first.",
+                            date
+                        )))
+                        .await;
+                    return;
+                }
+
+                // Group entities by normalized name
+                use std::collections::HashMap;
+                use std::collections::HashSet;
+
+                let mut entity_groups: HashMap<String, Vec<(String, String, String, String, String, String)>> = HashMap::new();
+
+                for (entity_norm, entity_type, sentiment, context, title, video_id, channel, _upload_date) in entities {
+                    entity_groups
+                        .entry(entity_norm.clone())
+                        .or_insert_with(Vec::new)
+                        .push((entity_type, sentiment, context, title, video_id, channel));
+                }
+
+                // Build a markdown summary document
+                let mut summary_lines = vec![
+                    format!("# Daily Summary: {}", date),
+                    String::new(),
+                    format!("## Top Entities ({} total)", entity_groups.len()),
+                    String::new(),
+                ];
+
+                // Sort entities by mention count (descending)
+                let mut sorted_entities: Vec<_> = entity_groups.iter().collect();
+                sorted_entities.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+                for (entity, mentions) in sorted_entities.iter().take(20) {
+                    summary_lines.push(format!("### {} ({} mentions)", entity, mentions.len()));
+                    summary_lines.push(String::new());
+
+                    // Show sentiment breakdown
+                    let mut sentiment_counts: HashMap<&str, usize> = HashMap::new();
+                    for (_, sentiment, _, _, _, _) in mentions.iter() {
+                        *sentiment_counts.entry(sentiment.as_str()).or_insert(0) += 1;
+                    }
+
+                    let sentiment_str: Vec<String> = sentiment_counts
+                        .iter()
+                        .map(|(s, c)| format!("{}: {}", s, c))
+                        .collect();
+
+                    summary_lines.push(format!("**Sentiment:** {}", sentiment_str.join(", ")));
+                    summary_lines.push(String::new());
+
+                    // Show videos where this entity appeared with YouTube links
+                    summary_lines.push("**Videos:**".to_string());
+
+                    // Deduplicate by video_id (in case entity appears multiple times in same video)
+                    let mut seen_videos = HashSet::new();
+                    for (_, _, _context, title, video_id, channel) in mentions.iter() {
+                        if seen_videos.insert(video_id.clone()) {
+                            summary_lines.push(format!(
+                                "- [{}](https://youtube.com/watch?v={}) - {}",
+                                title, video_id, channel
+                            ));
+                        }
+                    }
+                    summary_lines.push(String::new());
+                }
+
+                let summary_text = summary_lines.join("\n");
+
+                // Store the summary in cache
+                let _ = cache_service.store_daily_summary(
+                    &date,
+                    &summary_text,
+                    entity_groups.len(),
+                    0, // We'd need to count distinct digests
+                    0, // We'd need to count distinct videos
+                );
+
+                let _ = tx
+                    .send(app::Message::SummaryLoaded {
+                        date: date.clone(),
+                        summary: summary_text,
+                    })
+                    .await;
+            }
+            Action::GenerateHtmlReport { mode } => {
+                // Initialize services
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                let html_generator = match services::html::HtmlGenerator::new() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize HTML generator: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Create reports directory
+                if let Err(e) = std::fs::create_dir_all("./reports") {
+                    let _ = tx
+                        .send(app::Message::Error(format!(
+                            "Failed to create reports directory: {}",
+                            e
+                        )))
+                        .await;
+                    return;
+                }
+
+                match mode {
+                    crate::commands::GenerateMode::Daily { date } => {
+                        // Determine date (use today if None)
+                        let date_str = date.unwrap_or_else(|| {
+                            chrono::Local::now().format("%Y-%m-%d").to_string()
+                        });
+
+                        // Get entities for the date
+                        let entities = match cache_service.get_entities_for_date(&date_str) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(app::Message::Error(format!(
+                                        "Failed to get entities for {}: {}",
+                                        date_str, e
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        if entities.is_empty() {
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "No data found for {}. Run /digest first.",
+                                    date_str
+                                )))
+                                .await;
+                            return;
+                        }
+
+                        // Get digests for the date
+                        let digests = match cache_service.get_digests_for_date(&date_str) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(app::Message::Error(format!(
+                                        "Failed to get digests for {}: {}",
+                                        date_str, e
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        // Generate HTML
+                        let html = match html_generator.generate_daily_report(&date_str, entities, digests) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(app::Message::Error(format!(
+                                        "Failed to generate HTML: {}",
+                                        e
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        // Write to file
+                        let filename = format!("./reports/daily-{}.html", date_str);
+                        if let Err(e) = std::fs::write(&filename, html) {
+                            let _ = tx
+                                .send(app::Message::Error(format!(
+                                    "Failed to write HTML file: {}",
+                                    e
+                                )))
+                                .await;
+                            return;
+                        }
+
+                        let _ = tx
+                            .send(app::Message::GenerateComplete {
+                                mode: "daily".to_string(),
+                                count: 1,
+                                path: filename,
+                            })
+                            .await;
+                    }
+                    crate::commands::GenerateMode::All => {
+                        // Get all dates with digests
+                        let dates = match cache_service.get_all_dates_with_digests() {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(app::Message::Error(format!(
+                                        "Failed to get dates with digests: {}",
+                                        e
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        if dates.is_empty() {
+                            let _ = tx
+                                .send(app::Message::Error(
+                                    "No digests found. Run /digest first.".to_string()
+                                ))
+                                .await;
+                            return;
+                        }
+
+                        let mut generated_count = 0;
+                        for date_str in dates {
+                            // Get entities for the date
+                            let entities = match cache_service.get_entities_for_date(&date_str) {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    tracing::warn!("Failed to get entities for {}: {}", date_str, e);
+                                    continue;
+                                }
+                            };
+
+                            if entities.is_empty() {
+                                tracing::warn!("No entities found for {}, skipping", date_str);
+                                continue;
+                            }
+
+                            // Get digests for the date
+                            let digests = match cache_service.get_digests_for_date(&date_str) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    tracing::warn!("Failed to get digests for {}: {}", date_str, e);
+                                    continue;
+                                }
+                            };
+
+                            // Generate HTML
+                            let html = match html_generator.generate_daily_report(&date_str, entities, digests) {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    tracing::warn!("Failed to generate HTML for {}: {}", date_str, e);
+                                    continue;
+                                }
+                            };
+
+                            // Write to file
+                            let filename = format!("./reports/daily-{}.html", date_str);
+                            if let Err(e) = std::fs::write(&filename, html) {
+                                tracing::warn!("Failed to write HTML file for {}: {}", date_str, e);
+                                continue;
+                            }
+
+                            generated_count += 1;
+                        }
+
+                        let _ = tx
+                            .send(app::Message::GenerateComplete {
+                                mode: "all".to_string(),
+                                count: generated_count,
+                                path: "./reports/".to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
         }
     });
+}
+
+async fn extract_entities_from_digest(
+    cache: services::cache::CacheService,
+    video_id: String,
+    digest_response: String,
+) -> Result<(), anyhow::Error> {
+    // Load extraction template
+    let template = std::fs::read_to_string("templates/extract_entities.md")?;
+
+    // Get digest_id from database
+    let digest_id = cache.get_digest_id(&video_id)?;
+
+    // Call LLM with low temperature for structured output
+    let llm = services::llm::LLMService::new()?;
+    let config = crate::config::Config::load()?;
+
+    // Get default provider config
+    let default_provider = &config.llm.default_provider;
+    let provider_config = match default_provider.as_str() {
+        "openai" => &config.llm.openai,
+        "claude" => &config.llm.claude,
+        "groq" => &config.llm.groq,
+        _ => &config.llm.groq, // Default to groq
+    };
+
+    let json_response = llm
+        .generate_digest(
+            default_provider,
+            &provider_config.model,
+            provider_config.max_tokens,
+            0.1, // Low temp for structured JSON
+            &template,
+            &digest_response,
+        )
+        .await;
+
+    match json_response {
+        Ok(json) => {
+            // Clean up JSON response - remove markdown code blocks if present
+            let cleaned_json = json
+                .trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim();
+
+            cache.insert_entities(digest_id, &video_id, cleaned_json)?;
+            tracing::info!("Extracted entities for video {}", video_id);
+        }
+        Err(e) => {
+            tracing::warn!("Entity extraction failed for {}: {}", video_id, e);
+            cache.mark_extraction_failed(digest_id, &e.to_string())?;
+        }
+    }
+
+    Ok(())
 }

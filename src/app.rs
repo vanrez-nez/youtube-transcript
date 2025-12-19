@@ -1,7 +1,12 @@
 // App state machine and update logic
 // Implements The Elm Architecture (TEA) pattern
 
-use crate::models::{search::SearchResult, state::AppState, transcript::EnhancedTranscript};
+use crate::commands::{DigestMode as CmdDigestMode, GenerateMode};
+use crate::models::{
+    search::SearchResult,
+    state::{AppState, DigestCandidate, DigestMode, DigestStatus},
+    transcript::EnhancedTranscript,
+};
 use crossterm::event::KeyEvent;
 use std::path::PathBuf;
 
@@ -22,6 +27,7 @@ pub enum Message {
     ShowHelp,
     ShowCachedList,
     ExecuteBatchCommand,
+    ExecuteDigestCommand(CmdDigestMode),
     BatchChannelUpdate {
         index: usize,
         status: crate::models::state::ChannelStatus,
@@ -30,6 +36,11 @@ pub enum Message {
         total_transcripts: usize,
         total_channels: usize,
     },
+
+    // Summary flow
+    ExecuteSummaryCommand { date: String },
+    SummaryLoaded { date: String, summary: String },
+    SummaryGenerationComplete { date: String },
 
     // Main menu
     // SelectMainMenuOption(usize), // DEPRECATED - replaced by command bar
@@ -69,6 +80,30 @@ pub enum Message {
     ConfirmExport(PathBuf),
     ExportComplete,
 
+    // Digest
+    DigestCandidatesLoaded {
+        mode: CmdDigestMode,
+        items: Vec<DigestCandidate>,
+    },
+    ToggleDigestSelection(usize),
+    ConfirmDigest,
+    DigestSelectionConfirmed(Vec<String>),
+    DigestProgress {
+        current: usize,
+        total: usize,
+        video_id: String,
+        title: String,
+    },
+    DigestComplete(usize),
+
+    // Generate HTML reports
+    ExecuteGenerateCommand(GenerateMode),
+    GenerateComplete {
+        mode: String,
+        count: usize,
+        path: String,
+    },
+
     // Navigation
     NavigateUp,
     NavigateDown,
@@ -98,10 +133,19 @@ pub enum Action {
         channel_id: String,
         max_results: usize,
     },
-    FetchAllTranscripts(Vec<String>),
+    FetchAllTranscripts(Vec<(String, Option<String>)>),
     Export(EnhancedTranscript, PathBuf),
     LoadCacheList,
     BatchFetch(Vec<crate::config::ChannelConfig>),
+    LoadDigestCandidates {
+        mode: CmdDigestMode,
+    },
+    StartDigest {
+        mode: CmdDigestMode,
+        selected_ids: Vec<String>,
+    },
+    GenerateDailySummary { date: String },
+    GenerateHtmlReport { mode: GenerateMode },
 }
 
 pub struct App {
@@ -246,6 +290,19 @@ impl App {
                                 Command::Batch => {
                                     return self.update(Message::ExecuteBatchCommand);
                                 }
+                                Command::Digest { mode } => {
+                                    return self.update(Message::ExecuteDigestCommand(mode));
+                                }
+                                Command::Summary { date } => {
+                                    // Use today if no date provided
+                                    let date_str = date.unwrap_or_else(|| {
+                                        chrono::Local::now().format("%Y-%m-%d").to_string()
+                                    });
+                                    return self.update(Message::ExecuteSummaryCommand { date: date_str });
+                                }
+                                Command::Generate { mode } => {
+                                    return self.update(Message::ExecuteGenerateCommand(mode));
+                                }
                             }
                         }
                         Err(e) => {
@@ -317,12 +374,68 @@ impl App {
                 }
             }
 
+            Message::ExecuteDigestCommand(mode) => {
+                // Load config
+                match crate::config::Config::load() {
+                    Ok(config) => {
+                        if !config.llm.enabled {
+                            self.state = AppState::CommandBar {
+                                input: String::new(),
+                                error_message: Some(
+                                    "LLM digesting disabled in config.json (llm.enabled = false)"
+                                        .to_string(),
+                                ),
+                            };
+                            return UpdateResult::Continue;
+                        }
+
+                        // For 'all', first compute how many transcripts are pending digests
+                        // For 'interactive', load last 50 and go to selection
+                        self.state = AppState::Loading {
+                            message: "Preparing digests...".to_string(),
+                            progress: None,
+                        };
+
+                        match mode {
+                            CmdDigestMode::All => {
+                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                    mode: CmdDigestMode::All,
+                                });
+                            }
+                            CmdDigestMode::Interactive => {
+                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                    mode: CmdDigestMode::Interactive,
+                                });
+                            }
+                            CmdDigestMode::Force => {
+                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                    mode: CmdDigestMode::Force,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.state = AppState::CommandBar {
+                            input: String::new(),
+                            error_message: Some(format!("Failed to load config: {}", e)),
+                        };
+                        UpdateResult::Continue
+                    }
+                }
+            }
+
             Message::BatchChannelUpdate { index, status } => {
                 if let AppState::BatchProcessing { channels } = &mut self.state {
                     if let Some(channel) = channels.get_mut(index) {
                         channel.status = status;
                     }
                 }
+                UpdateResult::Continue
+            }
+            Message::AllTranscriptsFetched(_transcripts)
+                if matches!(self.state, AppState::DigestProcessing { .. }) =>
+            {
+                // Should not happen in digest flow; ignore
                 UpdateResult::Continue
             }
 
@@ -346,6 +459,218 @@ impl App {
                         )),
                     };
                 }
+                UpdateResult::Continue
+            }
+
+            Message::DigestCandidatesLoaded { mode, items } => {
+                match mode {
+                    CmdDigestMode::All => {
+                        if items.is_empty() {
+                            self.state = AppState::CommandBar {
+                                input: String::new(),
+                                error_message: Some(
+                                    "No undigested transcripts available. Use /batch to fetch first."
+                                        .to_string(),
+                                ),
+                            };
+                            return UpdateResult::Continue;
+                        }
+                        let ids: Vec<String> = items.iter().map(|c| c.video_id.clone()).collect();
+                        self.state = AppState::DigestConfirm {
+                            count: ids.len(),
+                            mode: DigestMode::All,
+                            ids,
+                        };
+                    }
+                    CmdDigestMode::Interactive => {
+                        // Filter to show only retryable transcripts (not successfully digested)
+                        let retryable_items: Vec<_> = items
+                            .into_iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.status,
+                                    DigestStatus::NotAttempted
+                                        | DigestStatus::Failed
+                                        | DigestStatus::RateLimited
+                                        | DigestStatus::Pending
+                                )
+                            })
+                            .collect();
+
+                        if retryable_items.is_empty() {
+                            self.state = AppState::CommandBar {
+                                input: String::new(),
+                                error_message: Some(
+                                    "No retryable transcripts available. Use /batch to fetch more."
+                                        .to_string(),
+                                ),
+                            };
+                            return UpdateResult::Continue;
+                        }
+
+                        let mut list_state = ratatui::widgets::ListState::default();
+                        list_state.select(Some(0));
+                        self.state = AppState::DigestSelection {
+                            items: retryable_items,
+                            list_state,
+                            selected: std::collections::HashSet::new(),
+                        };
+                    }
+                    CmdDigestMode::Force => {
+                        // Force mode: show ALL transcripts, including successfully digested ones
+                        if items.is_empty() {
+                            self.state = AppState::CommandBar {
+                                input: String::new(),
+                                error_message: Some(
+                                    "No transcripts available. Use /batch to fetch first."
+                                        .to_string(),
+                                ),
+                            };
+                            return UpdateResult::Continue;
+                        }
+
+                        let mut list_state = ratatui::widgets::ListState::default();
+                        list_state.select(Some(0));
+                        self.state = AppState::DigestSelection {
+                            items,
+                            list_state,
+                            selected: std::collections::HashSet::new(),
+                        };
+                    }
+                }
+                UpdateResult::Continue
+            }
+
+            Message::ConfirmDigest => {
+                if let AppState::DigestConfirm { ids, .. } = &self.state {
+                    let ids_clone = ids.clone();
+                    if ids_clone.is_empty() {
+                        self.state = AppState::CommandBar {
+                            input: String::new(),
+                            error_message: Some("No transcripts to digest.".to_string()),
+                        };
+                        return UpdateResult::Continue;
+                    }
+                    let total = ids_clone.len();
+                    self.state = AppState::DigestProcessing {
+                        total,
+                        current: 0,
+                        current_video_id: String::new(),
+                        current_title: "Preparing...".to_string(),
+                    };
+                    return UpdateResult::Action(Action::StartDigest {
+                        mode: CmdDigestMode::All,
+                        selected_ids: ids_clone,
+                    });
+                }
+                UpdateResult::Continue
+            }
+
+            Message::DigestSelectionConfirmed(_) => {
+                if let AppState::DigestSelection {
+                    items, selected, ..
+                } = &self.state
+                {
+                    let selected_ids: Vec<String> = selected
+                        .iter()
+                        .copied()
+                        .filter_map(|idx| items.get(idx).map(|c| c.video_id.clone()))
+                        .collect();
+
+                    if selected_ids.is_empty() {
+                        return UpdateResult::Continue;
+                    }
+
+                    let total = selected_ids.len();
+                    self.state = AppState::DigestProcessing {
+                        total,
+                        current: 0,
+                        current_video_id: String::new(),
+                        current_title: "Preparing...".to_string(),
+                    };
+                    return UpdateResult::Action(Action::StartDigest {
+                        mode: CmdDigestMode::Interactive,
+                        selected_ids,
+                    });
+                }
+                UpdateResult::Continue
+            }
+
+            Message::DigestProgress {
+                current,
+                total,
+                video_id,
+                title,
+            } => {
+                if let AppState::DigestProcessing { .. } = self.state {
+                    self.state = AppState::DigestProcessing {
+                        total,
+                        current,
+                        current_video_id: video_id,
+                        current_title: title,
+                    };
+                }
+                UpdateResult::Continue
+            }
+
+            Message::DigestComplete(processed) => {
+                self.state = AppState::CommandBar {
+                    input: String::new(),
+                    error_message: Some(format!(
+                        "✓ Digest complete: {} transcript(s) processed.",
+                        processed
+                    )),
+                };
+                UpdateResult::Continue
+            }
+
+            Message::ExecuteSummaryCommand { date } => {
+                self.state = AppState::Loading {
+                    message: format!("Generating summary for {}...", date),
+                    progress: None,
+                };
+                UpdateResult::Action(Action::GenerateDailySummary { date })
+            }
+
+            Message::SummaryLoaded { date, summary } => {
+                self.state = AppState::SummaryView { date, summary };
+                UpdateResult::Continue
+            }
+
+            Message::SummaryGenerationComplete { date } => {
+                self.state = AppState::CommandBar {
+                    input: String::new(),
+                    error_message: Some(format!(
+                        "✓ Summary generated for {}. Use /summary {} to view.",
+                        date, date
+                    )),
+                };
+                UpdateResult::Continue
+            }
+
+            Message::ExecuteGenerateCommand(mode) => {
+                let message = match &mode {
+                    GenerateMode::Daily { date } => {
+                        let date_str = date.as_deref().unwrap_or("today");
+                        format!("Generating HTML report for {}...", date_str)
+                    }
+                    GenerateMode::All => "Generating HTML reports for all dates...".to_string(),
+                };
+                self.state = AppState::Loading {
+                    message,
+                    progress: None,
+                };
+                UpdateResult::Action(Action::GenerateHtmlReport { mode })
+            }
+
+            Message::GenerateComplete { mode: _, count, path } => {
+                self.state = AppState::CommandBar {
+                    input: String::new(),
+                    error_message: Some(format!(
+                        "✓ Generated {} HTML report(s) in {}",
+                        count, path
+                    )),
+                };
                 UpdateResult::Continue
             }
 
@@ -440,26 +765,45 @@ impl App {
             }
 
             Message::NavigateUp => {
-                if let AppState::SearchResults { list_state, .. } = &mut self.state {
-                    let current = list_state.selected().unwrap_or(0);
-                    if current > 0 {
-                        list_state.select(Some(current - 1));
+                match &mut self.state {
+                    AppState::SearchResults { list_state, .. } => {
+                        let current = list_state.selected().unwrap_or(0);
+                        if current > 0 {
+                            list_state.select(Some(current - 1));
+                        }
                     }
+                    AppState::DigestSelection { list_state, .. } => {
+                        let current = list_state.selected().unwrap_or(0);
+                        if current > 0 {
+                            list_state.select(Some(current - 1));
+                        }
+                    }
+                    _ => {}
                 }
                 UpdateResult::Continue
             }
 
             Message::NavigateDown => {
-                if let AppState::SearchResults {
-                    results,
-                    list_state,
-                    ..
-                } = &mut self.state
-                {
-                    let current = list_state.selected().unwrap_or(0);
-                    if current + 1 < results.len() {
-                        list_state.select(Some(current + 1));
+                match &mut self.state {
+                    AppState::SearchResults {
+                        results,
+                        list_state,
+                        ..
+                    } => {
+                        let current = list_state.selected().unwrap_or(0);
+                        if current + 1 < results.len() {
+                            list_state.select(Some(current + 1));
+                        }
                     }
+                    AppState::DigestSelection {
+                        items, list_state, ..
+                    } => {
+                        let current = list_state.selected().unwrap_or(0);
+                        if current + 1 < items.len() {
+                            list_state.select(Some(current + 1));
+                        }
+                    }
+                    _ => {}
                 }
                 UpdateResult::Continue
             }
@@ -483,6 +827,22 @@ impl App {
                     let current = table_state.selected().unwrap_or(0);
                     if current + 1 < items.len() {
                         table_state.select(Some(current + 1));
+                    }
+                }
+                UpdateResult::Continue
+            }
+
+            Message::ToggleDigestSelection(index) => {
+                if let AppState::DigestSelection {
+                    selected, items, ..
+                } = &mut self.state
+                {
+                    if index < items.len() {
+                        if selected.contains(&index) {
+                            selected.remove(&index);
+                        } else {
+                            selected.insert(index);
+                        }
                     }
                 }
                 UpdateResult::Continue
@@ -677,15 +1037,17 @@ impl App {
                         }),
                     };
                 } else {
-                    let video_ids: Vec<String> =
-                        results.iter().map(|r| r.video_id.clone()).collect();
+                    let video_items: Vec<(String, Option<String>)> = results
+                        .iter()
+                        .map(|r| (r.video_id.clone(), Some(r.published_date.clone())))
+                        .collect();
 
                     self.state = AppState::Loading {
-                        message: format!("Fetching {} transcript(s)...", video_ids.len()),
-                        progress: Some((0, video_ids.len())),
+                        message: format!("Fetching {} transcript(s)...", video_items.len()),
+                        progress: Some((0, video_items.len())),
                     };
 
-                    return UpdateResult::Action(Action::FetchAllTranscripts(video_ids));
+                    return UpdateResult::Action(Action::FetchAllTranscripts(video_items));
                 }
                 UpdateResult::Continue
             }

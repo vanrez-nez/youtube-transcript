@@ -3,6 +3,7 @@
 
 use crate::models::transcript::EnhancedTranscript;
 use crate::services::cache::CacheService;
+use crate::utils::text::strip_emoticons;
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 use yt_transcript_rs::YouTubeTranscriptApi;
@@ -28,6 +29,7 @@ impl TranscriptService {
         &self,
         video_id: &str,
         languages: &[String],
+        upload_date: Option<String>,
     ) -> Result<EnhancedTranscript> {
         // Try cache first
         if let Some(cache) = &self.cache {
@@ -50,7 +52,7 @@ impl TranscriptService {
                     "Video details fetched: {} by {}",
                     details.title, details.author
                 );
-                (details.title, details.author)
+                (strip_emoticons(&details.title), strip_emoticons(&details.author))
             }
             Err(e) => {
                 debug!("Failed to fetch video details: {}", e);
@@ -77,7 +79,8 @@ impl TranscriptService {
             text.len()
         );
 
-        let enhanced = EnhancedTranscript::new(video_id.to_string(), title, channel, text);
+        let enhanced =
+            EnhancedTranscript::new(video_id.to_string(), title, channel, text, upload_date);
 
         // Store in cache (fire-and-forget - don't block on errors)
         if let Some(cache) = &self.cache {
@@ -105,7 +108,7 @@ impl TranscriptService {
         let mut results = Vec::new();
 
         for (i, video_id) in video_ids.into_iter().enumerate() {
-            let result = self.fetch_transcript(&video_id, languages).await;
+            let result = self.fetch_transcript(&video_id, languages, None).await;
             results.push(result);
             on_progress(i + 1, total);
         }
@@ -117,23 +120,26 @@ impl TranscriptService {
     /// Unlike fetch_transcripts_batch, this continues on errors and returns Vec<EnhancedTranscript>
     pub async fn fetch_all_transcripts<F>(
         &self,
-        video_ids: Vec<String>,
+        video_items: Vec<(String, Option<String>)>,
         languages: &[String],
         mut on_progress: F,
     ) -> Vec<EnhancedTranscript>
     where
         F: FnMut(usize, usize),
     {
-        let total = video_ids.len();
+        let total = video_items.len();
         let mut transcripts = Vec::new();
         let mut failed_count = 0;
 
         info!("Starting batch transcript fetch: {} videos", total);
 
-        for (i, video_id) in video_ids.into_iter().enumerate() {
+        for (i, (video_id, upload_date)) in video_items.into_iter().enumerate() {
             debug!("Processing video {}/{}: {}", i + 1, total, video_id);
 
-            match self.fetch_transcript(&video_id, languages).await {
+            match self
+                .fetch_transcript(&video_id, languages, upload_date)
+                .await
+            {
                 Ok(transcript) => {
                     debug!(
                         "Successfully fetched transcript for video {}/{}: {}",

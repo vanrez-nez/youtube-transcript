@@ -23,12 +23,16 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Message {
         AppState::Loading { .. } => Message::KeyPress(key), // No action during loading
         AppState::BatchProcessing { .. } => Message::KeyPress(key), // No action during batch processing
         AppState::BatchCompleted { .. } => handle_batch_completed_keys(key),
+        AppState::DigestConfirm { .. } => handle_digest_confirm_keys(key),
+        AppState::DigestSelection { .. } => handle_digest_selection_keys(state, key),
+        AppState::DigestProcessing { .. } => Message::KeyPress(key), // No action during processing
         AppState::TranscriptView { .. } => handle_transcript_view_keys(key),
         AppState::MultiTranscriptView { .. } => handle_multi_transcript_keys(key),
         AppState::Export { .. } => handle_export_keys(key),
         AppState::Error { .. } => handle_error_keys(key),
         AppState::Help => handle_help_keys(key),
         AppState::ListCache { .. } => handle_list_cache_keys(key),
+        AppState::SummaryView { .. } => handle_summary_view_keys(key),
     }
 }
 
@@ -153,6 +157,40 @@ fn handle_export_keys(key: KeyEvent) -> Message {
 fn handle_error_keys(key: KeyEvent) -> Message {
     match key.code {
         KeyCode::Esc | KeyCode::Enter => Message::GoBack,
+        _ => Message::KeyPress(key),
+    }
+}
+
+fn handle_digest_confirm_keys(key: KeyEvent) -> Message {
+    match key.code {
+        KeyCode::Enter => Message::ConfirmDigest,
+        KeyCode::Esc => Message::GoBack,
+        _ => Message::KeyPress(key),
+    }
+}
+
+fn handle_digest_selection_keys(state: &AppState, key: KeyEvent) -> Message {
+    use crossterm::event::KeyCode;
+
+    let current_index = if let AppState::DigestSelection { list_state, .. } = state {
+        list_state.selected().unwrap_or(0)
+    } else {
+        0
+    };
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Message::NavigateUp,
+        KeyCode::Down | KeyCode::Char('j') => Message::NavigateDown,
+        KeyCode::Char(' ') => Message::ToggleDigestSelection(current_index),
+        KeyCode::Enter => Message::DigestSelectionConfirmed(Vec::new()), // actual selection handled in app state
+        KeyCode::Esc => Message::GoBack,
+        _ => Message::KeyPress(key),
+    }
+}
+
+fn handle_summary_view_keys(key: KeyEvent) -> Message {
+    match key.code {
+        KeyCode::Esc => Message::GoBack,
         _ => Message::KeyPress(key),
     }
 }

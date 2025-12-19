@@ -10,6 +10,22 @@ pub enum Command {
     List,
     Help,
     Batch,
+    Digest { mode: DigestMode },
+    Summary { date: Option<String> },
+    Generate { mode: GenerateMode },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DigestMode {
+    All,
+    Interactive,
+    Force,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenerateMode {
+    Daily { date: Option<String> },
+    All,
 }
 
 pub struct CommandParser;
@@ -19,7 +35,7 @@ impl CommandParser {
         let input = input.trim();
 
         // Must start with /
-        if !input.starts_with('/') {
+        if !input.starts_with('/') && !input.starts_with('\\') {
             return Err(anyhow!("Commands must start with /"));
         }
 
@@ -74,6 +90,51 @@ impl CommandParser {
                     return Err(anyhow!("Usage: /batch (no arguments)"));
                 }
                 Ok(Command::Batch)
+            }
+            "digest" => {
+                if parts.len() != 2 {
+                    return Err(anyhow!("Usage: /digest <all|interactive|force>"));
+                }
+                let mode = match parts[1] {
+                    "all" => DigestMode::All,
+                    "interactive" => DigestMode::Interactive,
+                    "force" => DigestMode::Force,
+                    _ => return Err(anyhow!("Usage: /digest <all|interactive|force>")),
+                };
+                Ok(Command::Digest { mode })
+            }
+            "summary" => {
+                // /summary [YYYY-MM-DD]
+                // If no date provided, use today
+                let date = if parts.len() > 1 {
+                    Some(parts[1].to_string())
+                } else {
+                    None
+                };
+                Ok(Command::Summary { date })
+            }
+            "generate" => {
+                if parts.len() < 2 {
+                    return Err(anyhow!("Usage: /generate <daily|all> [date]"));
+                }
+                let mode = match parts[1] {
+                    "daily" => {
+                        let date = if parts.len() > 2 {
+                            Some(parts[2].to_string())
+                        } else {
+                            None
+                        };
+                        GenerateMode::Daily { date }
+                    }
+                    "all" => {
+                        if parts.len() > 2 {
+                            return Err(anyhow!("Usage: /generate all (no date argument)"));
+                        }
+                        GenerateMode::All
+                    }
+                    _ => return Err(anyhow!("Usage: /generate <daily|all> [date]")),
+                };
+                Ok(Command::Generate { mode })
             }
             cmd => Err(anyhow!(
                 "Unknown command: /{}. Type /help for available commands.",
@@ -284,6 +345,122 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "Usage: /batch (no arguments)"
+        );
+    }
+
+    #[test]
+    fn test_digest_all() {
+        let result = CommandParser::parse("/digest all");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Digest {
+                mode: DigestMode::All
+            }
+        );
+    }
+
+    #[test]
+    fn test_digest_interactive() {
+        let result = CommandParser::parse("/digest interactive");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Digest {
+                mode: DigestMode::Interactive
+            }
+        );
+    }
+
+    #[test]
+    fn test_digest_usage_error() {
+        let result = CommandParser::parse("/digest");
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Usage: /digest <all|interactive|force>"
+        );
+    }
+
+    #[test]
+    fn test_digest_force() {
+        let result = CommandParser::parse("/digest force");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Digest {
+                mode: DigestMode::Force
+            }
+        );
+    }
+
+    #[test]
+    fn test_summary_default() {
+        let result = CommandParser::parse("/summary");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Summary { date: None }
+        );
+    }
+
+    #[test]
+    fn test_summary_with_date() {
+        let result = CommandParser::parse("/summary 2025-01-15");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Summary {
+                date: Some("2025-01-15".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn test_generate_daily_default() {
+        let result = CommandParser::parse("/generate daily");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Generate {
+                mode: GenerateMode::Daily { date: None }
+            }
+        );
+    }
+
+    #[test]
+    fn test_generate_daily_with_date() {
+        let result = CommandParser::parse("/generate daily 2025-12-18");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Generate {
+                mode: GenerateMode::Daily {
+                    date: Some("2025-12-18".to_string())
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn test_generate_all() {
+        let result = CommandParser::parse("/generate all");
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            Command::Generate {
+                mode: GenerateMode::All
+            }
+        );
+    }
+
+    #[test]
+    fn test_generate_usage_error() {
+        let result = CommandParser::parse("/generate");
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Usage: /generate <daily|all> [date]"
         );
     }
 }

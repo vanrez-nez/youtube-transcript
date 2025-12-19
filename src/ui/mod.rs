@@ -1,6 +1,7 @@
 pub mod batch_view;
 pub mod channel_view;
 pub mod command_bar;
+pub mod digest_view;
 pub mod search_view;
 pub mod status_bar;
 pub mod transcript_view;
@@ -113,6 +114,34 @@ pub fn render(app: &mut App, f: &mut Frame) {
         }
         AppState::BatchCompleted { channels, .. } => {
             batch_view::render_batch_progress(f, chunks[0], channels, true);
+        }
+        AppState::DigestConfirm { count, .. } => {
+            digest_view::render_confirm(f, chunks[0], *count);
+        }
+        AppState::DigestSelection {
+            items,
+            list_state,
+            selected,
+        } => {
+            digest_view::render_selection(f, chunks[0], items, list_state, selected);
+        }
+        AppState::DigestProcessing {
+            total,
+            current,
+            current_video_id,
+            current_title,
+        } => {
+            digest_view::render_progress(
+                f,
+                chunks[0],
+                *current,
+                *total,
+                current_video_id,
+                current_title,
+            );
+        }
+        AppState::SummaryView { date, summary } => {
+            digest_view::render_summary(f, chunks[0], date, summary);
         }
     }
 
