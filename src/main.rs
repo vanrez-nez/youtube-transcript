@@ -86,7 +86,7 @@ async fn run_app<B: ratatui::backend::Backend>(
             match app.update(msg) {
                 UpdateResult::Continue => {}
                 UpdateResult::Action(action) => {
-                    spawn_action(action, tx.clone());
+                    spawn_action(*action, tx.clone());
                 }
                 UpdateResult::Quit => {
                     return Ok(());
@@ -338,124 +338,163 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     }
                 };
 
+                use crate::models::state::ChannelStatus;
+                use futures::stream::{self, StreamExt};
+
+                const CHANNEL_CONCURRENCY: usize = 3;
                 let total = channels.len();
-                let mut total_transcripts = 0;
 
-                for (index, channel_config) in channels.iter().enumerate() {
-                    use crate::models::state::ChannelStatus;
+                tracing::info!(
+                    "Starting parallel channel processing: {} channels with concurrency {}",
+                    total,
+                    CHANNEL_CONCURRENCY
+                );
 
-                    // Update status: Resolving
-                    tx.send(app::Message::BatchChannelUpdate {
-                        index,
-                        status: ChannelStatus::Resolving,
-                    })
-                    .await
-                    .ok();
+                // Process channels in parallel
+                let channel_items: Vec<_> = channels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, config)| (index, config.clone()))
+                    .collect();
 
-                    // Resolve channel
-                    let (channel_id, _channel_title) = match youtube_service
-                        .resolve_channel(&channel_config.identifier)
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to resolve channel {}: {}",
-                                channel_config.identifier,
-                                e
+                let results: Vec<_> = stream::iter(channel_items)
+                    .map(|(index, channel_config)| {
+                        let youtube_service = youtube_service.clone();
+                        let transcript_service = transcript_service.clone();
+                        let tx = tx.clone();
+
+                        async move {
+                            // Update status: Resolving
+                            let _ = tx
+                                .send(app::Message::BatchChannelUpdate {
+                                    index,
+                                    status: ChannelStatus::Resolving,
+                                })
+                                .await;
+
+                            // Resolve channel
+                            let (channel_id, _channel_title) = match youtube_service
+                                .resolve_channel(&channel_config.identifier)
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Failed to resolve channel {}: {}",
+                                        channel_config.identifier,
+                                        e
+                                    );
+                                    let _ = tx
+                                        .send(app::Message::BatchChannelUpdate {
+                                            index,
+                                            status: ChannelStatus::Failed {
+                                                error: e.to_string(),
+                                            },
+                                        })
+                                        .await;
+                                    return (index, 0);
+                                }
+                            };
+
+                            // Update status: Fetching videos
+                            let _ = tx
+                                .send(app::Message::BatchChannelUpdate {
+                                    index,
+                                    status: ChannelStatus::FetchingVideos,
+                                })
+                                .await;
+
+                            // Fetch videos
+                            let videos = match youtube_service
+                                .fetch_channel_videos(&channel_id, channel_config.limit)
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Failed to fetch videos from {}: {}",
+                                        channel_config.identifier,
+                                        e
+                                    );
+                                    let _ = tx
+                                        .send(app::Message::BatchChannelUpdate {
+                                            index,
+                                            status: ChannelStatus::Failed {
+                                                error: e.to_string(),
+                                            },
+                                        })
+                                        .await;
+                                    return (index, 0);
+                                }
+                            };
+
+                            if videos.is_empty() {
+                                tracing::warn!(
+                                    "No videos found for channel {}",
+                                    channel_config.identifier
+                                );
+                                let _ = tx
+                                    .send(app::Message::BatchChannelUpdate {
+                                        index,
+                                        status: ChannelStatus::Failed {
+                                            error: "No videos found".to_string(),
+                                        },
+                                    })
+                                    .await;
+                                return (index, 0);
+                            }
+
+                            let video_items: Vec<(String, Option<String>)> = videos
+                                .iter()
+                                .map(|v| (v.video_id.clone(), Some(v.published_date.clone())))
+                                .collect();
+
+                            // Fetch transcripts with progress
+                            let languages = vec!["en".to_string()];
+                            let tx_clone = tx.clone();
+                            let transcripts = transcript_service
+                                .fetch_all_transcripts(
+                                    video_items,
+                                    &languages,
+                                    move |current, total| {
+                                        let _ =
+                                            tx_clone.try_send(app::Message::BatchChannelUpdate {
+                                                index,
+                                                status: ChannelStatus::FetchingTranscripts {
+                                                    current,
+                                                    total,
+                                                },
+                                            });
+                                    },
+                                )
+                                .await;
+
+                            let fetched_count = transcripts.len();
+                            tracing::info!(
+                                "Fetched {} transcripts from {}",
+                                fetched_count,
+                                channel_config.identifier
                             );
-                            tx.send(app::Message::BatchChannelUpdate {
-                                index,
-                                status: ChannelStatus::Failed {
-                                    error: e.to_string(),
-                                },
-                            })
-                            .await
-                            .ok();
-                            continue;
+
+                            // Update status: Completed
+                            let _ = tx
+                                .send(app::Message::BatchChannelUpdate {
+                                    index,
+                                    status: ChannelStatus::Completed {
+                                        count: fetched_count,
+                                    },
+                                })
+                                .await;
+
+                            (index, fetched_count)
                         }
-                    };
-
-                    // Update status: Fetching videos
-                    tx.send(app::Message::BatchChannelUpdate {
-                        index,
-                        status: ChannelStatus::FetchingVideos,
                     })
-                    .await
-                    .ok();
+                    .buffer_unordered(CHANNEL_CONCURRENCY)
+                    .collect()
+                    .await;
 
-                    // Fetch videos
-                    let videos = match youtube_service
-                        .fetch_channel_videos(&channel_id, channel_config.limit)
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to fetch videos from {}: {}",
-                                channel_config.identifier,
-                                e
-                            );
-                            tx.send(app::Message::BatchChannelUpdate {
-                                index,
-                                status: ChannelStatus::Failed {
-                                    error: e.to_string(),
-                                },
-                            })
-                            .await
-                            .ok();
-                            continue;
-                        }
-                    };
-
-                    if videos.is_empty() {
-                        tracing::warn!("No videos found for channel {}", channel_config.identifier);
-                        tx.send(app::Message::BatchChannelUpdate {
-                            index,
-                            status: ChannelStatus::Failed {
-                                error: "No videos found".to_string(),
-                            },
-                        })
-                        .await
-                        .ok();
-                        continue;
-                    }
-
-                    let video_items: Vec<(String, Option<String>)> = videos
-                        .iter()
-                        .map(|v| (v.video_id.clone(), Some(v.published_date.clone())))
-                        .collect();
-
-                    // Fetch transcripts with progress
-                    let languages = vec!["en".to_string()];
-                    let tx_clone = tx.clone();
-                    let transcripts = transcript_service
-                        .fetch_all_transcripts(video_items, &languages, move |current, total| {
-                            let _ = tx_clone.try_send(app::Message::BatchChannelUpdate {
-                                index,
-                                status: ChannelStatus::FetchingTranscripts { current, total },
-                            });
-                        })
-                        .await;
-
-                    let fetched_count = transcripts.len();
-                    total_transcripts += fetched_count;
-                    tracing::info!(
-                        "Fetched {} transcripts from {}",
-                        fetched_count,
-                        channel_config.identifier
-                    );
-
-                    // Update status: Completed
-                    tx.send(app::Message::BatchChannelUpdate {
-                        index,
-                        status: ChannelStatus::Completed {
-                            count: fetched_count,
-                        },
-                    })
-                    .await
-                    .ok();
-                }
+                // Calculate total transcripts from results
+                let total_transcripts: usize = results.iter().map(|(_, count)| count).sum();
 
                 // Done with batch processing
                 tx.send(app::Message::BatchComplete {
@@ -537,10 +576,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = tx
-                            .send(app::Message::Error(format!(
-                                "Failed to load config: {}",
-                                e
-                            )))
+                            .send(app::Message::Error(format!("Failed to load config: {}", e)))
                             .await;
                         return;
                     }
@@ -663,11 +699,12 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         Err(e) => {
                             // Determine if this is a rate limit error
                             let error_str = e.to_string();
-                            let status = if error_str.contains("rate limit") || error_str.contains("429") {
-                                "rate_limited"
-                            } else {
-                                "failed"
-                            };
+                            let status =
+                                if error_str.contains("rate limit") || error_str.contains("429") {
+                                    "rate_limited"
+                                } else {
+                                    "failed"
+                                };
 
                             // Store error status
                             let _ = cache_service.update_digest_status(
@@ -714,7 +751,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     Ok(Some((summary_text, last_updated))) => {
                         // Check if there are new digests since last update
                         match cache_service.count_digests_since(&date, last_updated) {
-                            Ok(new_count) if new_count == 0 => {
+                            Ok(0) => {
                                 // Summary is fresh, return it
                                 let _ = tx
                                     .send(app::Message::SummaryLoaded {
@@ -762,13 +799,28 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                 use std::collections::HashMap;
                 use std::collections::HashSet;
 
-                let mut entity_groups: HashMap<String, Vec<(String, String, String, String, String, String)>> = HashMap::new();
+                type EntityMention = (String, String, String, String, String, String);
+                let mut entity_groups: HashMap<String, Vec<EntityMention>> = HashMap::new();
 
-                for (entity_norm, entity_type, sentiment, context, title, video_id, channel, _upload_date) in entities {
-                    entity_groups
-                        .entry(entity_norm.clone())
-                        .or_insert_with(Vec::new)
-                        .push((entity_type, sentiment, context, title, video_id, channel));
+                for (
+                    entity_norm,
+                    entity_type,
+                    sentiment,
+                    context,
+                    title,
+                    video_id,
+                    channel,
+                    _upload_date,
+                ) in entities
+                {
+                    entity_groups.entry(entity_norm.clone()).or_default().push((
+                        entity_type,
+                        sentiment,
+                        context,
+                        title,
+                        video_id,
+                        channel,
+                    ));
                 }
 
                 // Build a markdown summary document
@@ -877,9 +929,8 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                 match mode {
                     crate::commands::GenerateMode::Daily { date } => {
                         // Determine date (use today if None)
-                        let date_str = date.unwrap_or_else(|| {
-                            chrono::Local::now().format("%Y-%m-%d").to_string()
-                        });
+                        let date_str = date
+                            .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
 
                         // Get entities for the date
                         let entities = match cache_service.get_entities_for_date(&date_str) {
@@ -920,7 +971,9 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         };
 
                         // Generate HTML
-                        let html = match html_generator.generate_daily_report(&date_str, entities, digests) {
+                        let html = match html_generator
+                            .generate_daily_report(&date_str, entities, digests)
+                        {
                             Ok(h) => h,
                             Err(e) => {
                                 let _ = tx
@@ -946,7 +999,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         }
 
                         let _ = tx
-                            .send(app::Message::GenerateComplete {
+                            .send(app::Message::ReportComplete {
                                 mode: "daily".to_string(),
                                 count: 1,
                                 path: filename,
@@ -971,7 +1024,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         if dates.is_empty() {
                             let _ = tx
                                 .send(app::Message::Error(
-                                    "No digests found. Run /digest first.".to_string()
+                                    "No digests found. Run /digest first.".to_string(),
                                 ))
                                 .await;
                             return;
@@ -983,7 +1036,11 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                             let entities = match cache_service.get_entities_for_date(&date_str) {
                                 Ok(e) => e,
                                 Err(e) => {
-                                    tracing::warn!("Failed to get entities for {}: {}", date_str, e);
+                                    tracing::warn!(
+                                        "Failed to get entities for {}: {}",
+                                        date_str,
+                                        e
+                                    );
                                     continue;
                                 }
                             };
@@ -1003,10 +1060,16 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                             };
 
                             // Generate HTML
-                            let html = match html_generator.generate_daily_report(&date_str, entities, digests) {
+                            let html = match html_generator
+                                .generate_daily_report(&date_str, entities, digests)
+                            {
                                 Ok(h) => h,
                                 Err(e) => {
-                                    tracing::warn!("Failed to generate HTML for {}: {}", date_str, e);
+                                    tracing::warn!(
+                                        "Failed to generate HTML for {}: {}",
+                                        date_str,
+                                        e
+                                    );
                                     continue;
                                 }
                             };
@@ -1022,7 +1085,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                         }
 
                         let _ = tx
-                            .send(app::Message::GenerateComplete {
+                            .send(app::Message::ReportComplete {
                                 mode: "all".to_string(),
                                 count: generated_count,
                                 path: "./reports/".to_string(),
@@ -1030,6 +1093,355 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                             .await;
                     }
                 }
+            }
+
+            Action::MigrateDates => {
+                // Initialize services
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                let youtube_service = match services::youtube::YouTubeService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize YouTube service: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Get videos with old date format
+                let videos_to_migrate = match cache_service.get_videos_with_old_date_format() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to query videos for migration: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                if videos_to_migrate.is_empty() {
+                    let _ = tx
+                        .send(app::Message::MigrationComplete { updated_count: 0 })
+                        .await;
+                    return;
+                }
+
+                tracing::info!(
+                    "Found {} videos with old date format, fetching updated timestamps...",
+                    videos_to_migrate.len()
+                );
+
+                // Extract video IDs
+                let video_ids: Vec<String> = videos_to_migrate
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect();
+
+                // Fetch published dates from YouTube API
+                let published_dates = match youtube_service.fetch_published_dates(&video_ids).await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to fetch published dates from YouTube: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Update database with new dates
+                let mut updated_count = 0;
+                for (video_id, old_date) in videos_to_migrate {
+                    if let Some(new_date) = published_dates.get(&video_id) {
+                        match cache_service.update_upload_date(&video_id, new_date) {
+                            Ok(_) => {
+                                updated_count += 1;
+                                tracing::info!(
+                                    "Updated {} from {:?} to {}",
+                                    video_id,
+                                    old_date,
+                                    new_date
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to update {} in database: {}",
+                                    video_id,
+                                    e
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            "YouTube API did not return published date for {}",
+                            video_id
+                        );
+                    }
+                }
+
+                let _ = tx
+                    .send(app::Message::MigrationComplete { updated_count })
+                    .await;
+            }
+
+            Action::ExportDigests { mode } => {
+                // Initialize cache service
+                let cache_service = match services::cache::CacheService::new() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to initialize storage: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                // Get all digests with metadata
+                let all_digests = match cache_service.get_all_digests_with_metadata() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = tx
+                            .send(app::Message::Error(format!(
+                                "Failed to load digests: {}",
+                                e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                if all_digests.is_empty() {
+                    let _ = tx
+                        .send(app::Message::Error(
+                            "No digests found. Run /digest first.".to_string(),
+                        ))
+                        .await;
+                    return;
+                }
+
+                // Filter digests based on mode
+                use chrono::{Datelike, NaiveDate};
+                let filtered_digests: Vec<_> = match &mode {
+                    crate::commands::ExportMode::Daily { date } => {
+                        let target_date = if let Some(d) = date {
+                            d.clone()
+                        } else {
+                            chrono::Local::now().format("%Y-%m-%d").to_string()
+                        };
+
+                        all_digests
+                            .into_iter()
+                            .filter(|(_, _, _, upload_date, _)| {
+                                if let Some(ud) = upload_date {
+                                    ud.starts_with(&target_date)
+                                } else {
+                                    false
+                                }
+                            })
+                            .collect()
+                    }
+                    crate::commands::ExportMode::Weekly { date } => {
+                        // Get week containing the date (or current week)
+                        let target_date = if let Some(d) = date {
+                            NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or_else(|_| {
+                                chrono::Local::now().naive_local().date()
+                            })
+                        } else {
+                            chrono::Local::now().naive_local().date()
+                        };
+
+                        // Get Monday of the week
+                        let week_start = target_date
+                            - chrono::Duration::days(target_date.weekday().num_days_from_monday() as i64);
+                        let week_end = week_start + chrono::Duration::days(6);
+
+                        all_digests
+                            .into_iter()
+                            .filter(|(_, _, _, upload_date, _)| {
+                                if let Some(ud) = upload_date {
+                                    if let Ok(date) =
+                                        NaiveDate::parse_from_str(&ud[..10], "%Y-%m-%d")
+                                    {
+                                        date >= week_start && date <= week_end
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            })
+                            .collect()
+                    }
+                    crate::commands::ExportMode::Monthly { date } => {
+                        // Get month containing the date (or current month)
+                        let target_month = if let Some(d) = date {
+                            d[..7].to_string() // YYYY-MM
+                        } else {
+                            chrono::Local::now().format("%Y-%m").to_string()
+                        };
+
+                        all_digests
+                            .into_iter()
+                            .filter(|(_, _, _, upload_date, _)| {
+                                if let Some(ud) = upload_date {
+                                    ud.starts_with(&target_month)
+                                } else {
+                                    false
+                                }
+                            })
+                            .collect()
+                    }
+                    crate::commands::ExportMode::All => all_digests,
+                };
+
+                if filtered_digests.is_empty() {
+                    let _ = tx
+                        .send(app::Message::Error("No digests found for selected period.".to_string()))
+                        .await;
+                    return;
+                }
+
+                // Group digests by date
+                use std::collections::BTreeMap;
+                let mut digests_by_date: BTreeMap<String, Vec<_>> = BTreeMap::new();
+
+                for (video_id, title, channel, upload_date, response) in filtered_digests {
+                    let date_key = if let Some(ud) = upload_date {
+                        ud[..10].to_string() // Extract YYYY-MM-DD
+                    } else {
+                        "Unknown".to_string()
+                    };
+
+                    digests_by_date
+                        .entry(date_key)
+                        .or_default()
+                        .push((video_id, title, channel, response));
+                }
+
+                // Generate markdown
+                let mut markdown = String::new();
+
+                // Add title based on mode
+                match &mode {
+                    crate::commands::ExportMode::Daily { date } => {
+                        let default_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        let date_str = date.as_deref().unwrap_or(&default_date);
+                        markdown.push_str(&format!("# Digests for {}\n\n", date_str));
+                    }
+                    crate::commands::ExportMode::Weekly { date } => {
+                        let date_str = date.as_deref().unwrap_or("this week");
+                        markdown.push_str(&format!("# Digests for week of {}\n\n", date_str));
+                    }
+                    crate::commands::ExportMode::Monthly { date } => {
+                        let month_str = if let Some(d) = date {
+                            &d[..7]
+                        } else {
+                            &chrono::Local::now().format("%Y-%m").to_string()
+                        };
+                        markdown.push_str(&format!("# Digests for {}\n\n", month_str));
+                    }
+                    crate::commands::ExportMode::All => {
+                        markdown.push_str("# All Digests\n\n");
+                    }
+                }
+
+                markdown.push_str(&format!(
+                    "Generated: {}\n\n",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                ));
+                markdown.push_str("---\n\n");
+
+                // Add digests grouped by date
+                for (date, digests) in digests_by_date.iter().rev() {
+                    markdown.push_str(&format!("## {}\n\n", date));
+
+                    for (video_id, title, channel, response) in digests {
+                        markdown.push_str(&format!("### {}\n\n", title));
+                        markdown.push_str(&format!("**Channel:** {}\n\n", channel));
+                        markdown
+                            .push_str(&format!("**Video:** https://youtube.com/watch?v={}\n\n", video_id));
+                        markdown.push_str(&format!("{}\n\n", response));
+                        markdown.push_str("---\n\n");
+                    }
+                }
+
+                // Create exports directory
+                if let Err(e) = std::fs::create_dir_all("./exports") {
+                    let _ = tx
+                        .send(app::Message::Error(format!(
+                            "Failed to create exports directory: {}",
+                            e
+                        )))
+                        .await;
+                    return;
+                }
+
+                // Generate filename based on mode
+                let filename = match &mode {
+                    crate::commands::ExportMode::Daily { date } => {
+                        let default_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        let date_str = date.as_deref().unwrap_or(&default_date);
+                        format!("./exports/digests-{}.md", date_str)
+                    }
+                    crate::commands::ExportMode::Weekly { date } => {
+                        let default_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        let date_str = date.as_deref().unwrap_or(&default_date);
+                        format!("./exports/digests-week-{}.md", date_str)
+                    }
+                    crate::commands::ExportMode::Monthly { date } => {
+                        let month_str = if let Some(d) = date {
+                            &d[..7]
+                        } else {
+                            &chrono::Local::now().format("%Y-%m").to_string()
+                        };
+                        format!("./exports/digests-{}.md", month_str)
+                    }
+                    crate::commands::ExportMode::All => {
+                        format!(
+                            "./exports/digests-all-{}.md",
+                            chrono::Local::now().format("%Y%m%d-%H%M%S")
+                        )
+                    }
+                };
+
+                // Write to file
+                if let Err(e) = std::fs::write(&filename, markdown) {
+                    let _ = tx
+                        .send(app::Message::Error(format!(
+                            "Failed to write export file: {}",
+                            e
+                        )))
+                        .await;
+                    return;
+                }
+
+                let _ = tx
+                    .send(app::Message::ExportComplete { filename })
+                    .await;
             }
         }
     });

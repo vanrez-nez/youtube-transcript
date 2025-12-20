@@ -1,34 +1,24 @@
 use crate::models::search::SearchResult;
 use crate::utils::text::strip_emoticons;
 use anyhow::Result;
+use governor::{Quota, RateLimiter};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
-/// Helper function to save API responses to JSON files for debugging
-fn save_response_to_file(endpoint_type: &str, identifier: &str, json_text: &str) {
-    use std::fs;
-    use std::path::PathBuf;
-
-    let output_dir = PathBuf::from("./req-outputs");
-    if let Err(e) = fs::create_dir_all(&output_dir) {
-        warn!("Failed to create req-outputs directory: {}", e);
-        return;
-    }
-
-    let filename = format!("{}-{}.json", endpoint_type, identifier);
-    let filepath = output_dir.join(filename);
-
-    if let Err(e) = fs::write(&filepath, json_text) {
-        warn!("Failed to write response to {}: {}", filepath.display(), e);
-    } else {
-        debug!("Saved API response to {}", filepath.display());
-    }
-}
-
+#[derive(Clone)]
 pub struct YouTubeService {
     client: reqwest::Client,
     api_key: String,
+    rate_limiter: Arc<
+        RateLimiter<
+            governor::state::direct::NotKeyed,
+            governor::state::InMemoryState,
+            governor::clock::DefaultClock,
+        >,
+    >,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +70,18 @@ struct ContentDetails {
 struct Statistics {
     #[serde(rename = "viewCount")]
     view_count: String,
+}
+
+// Video metadata response (for migrations)
+#[derive(Debug, Deserialize)]
+struct VideoMetadataResponse {
+    items: Vec<VideoMetadataItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VideoMetadataItem {
+    id: String,
+    snippet: VideoSnippet,
 }
 
 // Channel API response structures
@@ -198,7 +200,31 @@ impl YouTubeService {
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
 
-        Ok(Self { client, api_key })
+        // Create rate limiter: 10 requests per second with burst capacity of 20
+        let quota = Quota::per_second(NonZeroU32::new(10).unwrap())
+            .allow_burst(NonZeroU32::new(20).unwrap());
+        let rate_limiter = Arc::new(RateLimiter::direct(quota));
+
+        Ok(Self {
+            client,
+            api_key,
+            rate_limiter,
+        })
+    }
+
+    /// Rate-limited GET request
+    async fn rate_limited_get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        // Wait for rate limiter
+        self.rate_limiter.until_ready().await;
+
+        // Make request
+        self.client
+            .get(url)
+            .send()
+            .await?
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("API request failed: {}", e))
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<SearchResult>> {
@@ -211,19 +237,9 @@ impl YouTubeService {
             self.api_key
         );
 
-        let response_text = self
-            .client
-            .get(&search_url)
-            .send()
-            .await?
-            .text()
-            .await?;
-
-        // Save response to file for debugging
-        let safe_query = query.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-        save_response_to_file("search", &safe_query, &response_text);
-
-        let search_response: YouTubeSearchResponse = serde_json::from_str(&response_text)
+        let search_response: YouTubeSearchResponse = self
+            .rate_limited_get(&search_url)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to parse search response: {}", e))?;
 
         if search_response.items.is_empty() {
@@ -246,20 +262,9 @@ impl YouTubeService {
             self.api_key
         );
 
-        let response_text = self
-            .client
-            .get(&details_url)
-            .send()
-            .await?
-            .text()
-            .await?;
-
-        // Save response to file for debugging
-        let safe_query = query.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-        let identifier = format!("{}-details", safe_query);
-        save_response_to_file("videos", &identifier, &response_text);
-
-        let details_response: VideoDetailsResponse = serde_json::from_str(&response_text)
+        let details_response: VideoDetailsResponse = self
+            .rate_limited_get(&details_url)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to parse video details: {}", e))?;
 
         debug!("Got details for {} videos", details_response.items.len());
@@ -306,18 +311,9 @@ impl YouTubeService {
             channel_id, self.api_key
         );
 
-        let response_text = self
-            .client
-            .get(&url)
-            .send()
-            .await?
-            .text()
-            .await?;
-
-        // Save response to file for debugging
-        save_response_to_file("channels", &channel_id, &response_text);
-
-        let response: ChannelResponse = serde_json::from_str(&response_text)
+        let response: ChannelResponse = self
+            .rate_limited_get(&url)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to parse channel response: {}", e))?;
 
         if response.items.is_empty() {
@@ -407,6 +403,9 @@ impl YouTubeService {
         debug!("API URL: {}", url.replace(&self.api_key, "***"));
 
         debug!("Sending HTTP request to YouTube API...");
+        // Rate limit before request
+        self.rate_limiter.until_ready().await;
+
         let http_response = self.client.get(&url).send().await.map_err(|e| {
             error!("HTTP request failed: {}", e);
             anyhow::anyhow!("Failed to send request: {}", e)
@@ -417,9 +416,6 @@ impl YouTubeService {
 
         let response_text = http_response.text().await?;
         debug!("Response body length: {} bytes", response_text.len());
-
-        // Save response to file for debugging
-        save_response_to_file("channels-handle", handle, &response_text);
 
         let response: ChannelIdResponse = serde_json::from_str(&response_text).map_err(|e| {
             error!(
@@ -449,18 +445,9 @@ impl YouTubeService {
             self.api_key
         );
 
-        let response_text = self
-            .client
-            .get(&url)
-            .send()
-            .await?
-            .text()
-            .await?;
-
-        // Save response to file for debugging
-        save_response_to_file("channels-username", username, &response_text);
-
-        let response: ChannelIdResponse = serde_json::from_str(&response_text)
+        let response: ChannelIdResponse = self
+            .rate_limited_get(&url)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to parse channel ID response: {}", e))?;
 
         response
@@ -501,20 +488,9 @@ impl YouTubeService {
                 url.push_str(token);
             }
 
-            let response_text = self
-                .client
-                .get(&url)
-                .send()
-                .await?
-                .text()
-                .await?;
-
-            // Save response to file for debugging
-            let page_num = if page_token.is_some() { playlist_items.len() / 50 + 1 } else { 1 };
-            let identifier = format!("{}-page{}", uploads_playlist_id, page_num);
-            save_response_to_file("playlistItems", &identifier, &response_text);
-
-            let response: PlaylistItemsResponse = serde_json::from_str(&response_text)
+            let response: PlaylistItemsResponse = self
+                .rate_limited_get(&url)
+                .await
                 .map_err(|e| anyhow::anyhow!("Failed to parse playlist items response: {}", e))?;
 
             if response.items.is_empty() {
@@ -560,20 +536,9 @@ impl YouTubeService {
                 break;
             }
 
-            let response_text = self
-                .client
-                .get(&url)
-                .send()
-                .await?
-                .text()
-                .await?;
-
-            // Save response to file for debugging (continuation loop)
-            let page_num = playlist_items.len() / 50 + 1;
-            let identifier = format!("{}-page{}-cont", uploads_playlist_id, page_num);
-            save_response_to_file("playlistItems", &identifier, &response_text);
-
-            let response: PlaylistItemsResponse = serde_json::from_str(&response_text)
+            let response: PlaylistItemsResponse = self
+                .rate_limited_get(&url)
+                .await
                 .map_err(|e| anyhow::anyhow!("Failed to parse playlist items response: {}", e))?;
 
             if response.items.is_empty() {
@@ -609,26 +574,16 @@ impl YouTubeService {
 
         // Fetch video details in chunks of 50 to respect API limits
         let mut details_map: HashMap<String, VideoDetailsItem> = HashMap::new();
-        for (chunk_idx, chunk) in video_ids.chunks(50).enumerate() {
+        for chunk in video_ids.chunks(50) {
             let details_url = format!(
                 "https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id={}&key={}",
                 chunk.join(","),
                 self.api_key
             );
 
-            let response_text = self
-                .client
-                .get(&details_url)
-                .send()
-                .await?
-                .text()
-                .await?;
-
-            // Save response to file for debugging (use first video ID + chunk index)
-            let identifier = format!("{}-chunk{}", chunk.first().unwrap_or(&String::from("unknown")), chunk_idx);
-            save_response_to_file("videos", &identifier, &response_text);
-
-            let details_response: VideoDetailsResponse = serde_json::from_str(&response_text)
+            let details_response: VideoDetailsResponse = self
+                .rate_limited_get(&details_url)
+                .await
                 .map_err(|e| anyhow::anyhow!("Failed to parse video details: {}", e))?;
 
             for item in details_response.items {
@@ -690,18 +645,9 @@ impl YouTubeService {
             channel_id, self.api_key
         );
 
-        let response_text = self
-            .client
-            .get(&url)
-            .send()
-            .await?
-            .text()
-            .await?;
-
-        // Save response to file for debugging
-        save_response_to_file("channels-contentDetails", channel_id, &response_text);
-
-        let response: ChannelContentDetailsResponse = serde_json::from_str(&response_text)
+        let response: ChannelContentDetailsResponse = self
+            .rate_limited_get(&url)
+            .await
             .map_err(|e| anyhow::anyhow!("Failed to parse channel uploads response: {}", e))?;
 
         let uploads_id = response
@@ -718,6 +664,35 @@ impl YouTubeService {
         );
 
         Ok(uploads_id)
+    }
+
+    /// Fetch published dates for a batch of video IDs (for migration purposes)
+    /// Returns a HashMap of video_id -> ISO 8601 published_at timestamp
+    pub async fn fetch_published_dates(
+        &self,
+        video_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let mut result = HashMap::new();
+
+        // Process in chunks of 50 (YouTube API limit)
+        for chunk in video_ids.chunks(50) {
+            let url = format!(
+                "https://www.googleapis.com/youtube/v3/videos?part=snippet&id={}&key={}",
+                chunk.join(","),
+                self.api_key
+            );
+
+            let response: VideoMetadataResponse = self
+                .rate_limited_get(&url)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to fetch video metadata: {}", e))?;
+
+            for item in response.items {
+                result.insert(item.id, item.snippet.published_at);
+            }
+        }
+
+        Ok(result)
     }
 }
 
@@ -758,12 +733,8 @@ fn parse_iso8601_duration(duration: &str) -> u32 {
     total_seconds
 }
 
-// Format published date from ISO 8601 to human readable
+// Keep published date in ISO 8601 format for accurate time calculations
 fn format_published_date(date: &str) -> String {
-    // Simple formatting - could be improved
-    if let Some(pos) = date.find('T') {
-        date[..pos].to_string()
-    } else {
-        date.to_string()
-    }
+    // Return the full ISO 8601 timestamp so JavaScript can accurately calculate relative times
+    date.to_string()
 }

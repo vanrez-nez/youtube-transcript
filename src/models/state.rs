@@ -23,12 +23,12 @@ pub struct ChannelProgress {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DigestStatus {
-    NotAttempted,    // No digest record exists
-    Pending,         // Digest created but not processed
-    Processing,      // Currently being processed
-    Success,         // Successfully completed
-    Failed,          // Failed, can retry
-    RateLimited,     // Hit rate limit, needs retry with delay
+    NotAttempted, // No digest record exists
+    Pending,      // Digest created but not processed
+    Processing,   // Currently being processed
+    Success,      // Successfully completed
+    Failed,       // Failed, can retry
+    RateLimited,  // Hit rate limit, needs retry with delay
 }
 
 #[derive(Debug, Clone)]

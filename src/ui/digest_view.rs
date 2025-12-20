@@ -66,10 +66,7 @@ pub fn render_selection(
                     selected_marker, status_marker, item.title, item.channel
                 )
             } else {
-                format!(
-                    "{} {} – {}",
-                    selected_marker, item.title, item.channel
-                )
+                format!("{} {} – {}", selected_marker, item.title, item.channel)
             };
 
             ListItem::new(Line::raw(line))
@@ -165,10 +162,7 @@ fn parse_markdown_link(line: &str) -> Line<'_> {
                     Span::styled(prefix, Style::default().fg(Color::Gray)),
                     Span::styled(title, Style::default().fg(Color::Cyan)),
                     Span::styled(suffix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        format!(" [{}]", url),
-                        Style::default().fg(Color::Blue),
-                    ),
+                    Span::styled(format!(" [{}]", url), Style::default().fg(Color::Blue)),
                 ]);
             }
         }
@@ -238,10 +232,7 @@ pub fn render_summary(f: &mut Frame, area: Rect, date: &str, summary: &str) {
                     parse_markdown_link(line)
                 } else {
                     // Regular bullet point
-                    Line::from(Span::styled(
-                        line,
-                        Style::default().fg(Color::Gray),
-                    ))
+                    Line::from(Span::styled(line, Style::default().fg(Color::Gray)))
                 }
             } else {
                 Line::raw(line)

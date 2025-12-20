@@ -1,16 +1,35 @@
 // SQLite-based transcript storage service
 // Stores transcripts indefinitely at ./transcripts/storage.db
 
-use crate::models::{state::{DigestCandidate, DigestStatus}, transcript::EnhancedTranscript};
+use crate::models::{
+    state::{DigestCandidate, DigestStatus},
+    transcript::EnhancedTranscript,
+};
 use anyhow::{Context, Result};
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Type aliases for complex tuples
+type EntityRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+type DigestRow = (String, String, String, String, Option<String>);
+type DigestMetadata = (String, String, String, Option<String>, String);
+
 #[derive(Clone)]
 pub struct CacheService {
-    db_path: PathBuf,
+    pool: Pool<SqliteConnectionManager>,
 }
 
 impl CacheService {
@@ -29,25 +48,35 @@ impl CacheService {
                 .context("Failed to rename cache.db to storage.db")?;
         }
 
-        // Initialize database schema
+        // Initialize database schema with a temporary connection
         let mut conn = Connection::open(&db_path).context("Failed to open cache database")?;
-
         Self::init_schema(&mut conn)?;
+        drop(conn); // Close temporary connection
 
-        Ok(Self { db_path })
+        // Create connection pool
+        let manager = SqliteConnectionManager::file(&db_path);
+        let pool = Pool::builder()
+            .max_size(15) // Allow up to 15 concurrent connections
+            .build(manager)
+            .context("Failed to create connection pool")?;
+
+        Ok(Self { pool })
     }
 
     // Async wrapper for get operation
     pub async fn get(&self, video_id: &str) -> Result<Option<EnhancedTranscript>> {
         let video_id = video_id.to_string();
-        let db_path = self.db_path.clone();
+        let pool = self.pool.clone();
 
-        tokio::task::spawn_blocking(move || Self::get_blocking(&db_path, &video_id)).await?
+        tokio::task::spawn_blocking(move || Self::get_blocking(&pool, &video_id)).await?
     }
 
     // Synchronous get operation (runs in blocking thread)
-    fn get_blocking(db_path: &PathBuf, video_id: &str) -> Result<Option<EnhancedTranscript>> {
-        let conn = Connection::open(db_path)?;
+    fn get_blocking(
+        pool: &Pool<SqliteConnectionManager>,
+        video_id: &str,
+    ) -> Result<Option<EnhancedTranscript>> {
+        let conn = pool.get().context("Failed to get connection from pool")?;
 
         let mut stmt = conn.prepare(
             "SELECT video_id, title, channel, transcript, cached_at, upload_date
@@ -96,14 +125,17 @@ impl CacheService {
     // Async wrapper for set operation
     pub async fn set(&self, transcript: &EnhancedTranscript) -> Result<()> {
         let transcript = transcript.clone();
-        let db_path = self.db_path.clone();
+        let pool = self.pool.clone();
 
-        tokio::task::spawn_blocking(move || Self::set_blocking(&db_path, &transcript)).await?
+        tokio::task::spawn_blocking(move || Self::set_blocking(&pool, &transcript)).await?
     }
 
     // Synchronous set operation (runs in blocking thread)
-    fn set_blocking(db_path: &PathBuf, transcript: &EnhancedTranscript) -> Result<()> {
-        let conn = Connection::open(db_path)?;
+    fn set_blocking(
+        pool: &Pool<SqliteConnectionManager>,
+        transcript: &EnhancedTranscript,
+    ) -> Result<()> {
+        let conn = pool.get().context("Failed to get connection from pool")?;
 
         let transcript_json = serde_json::to_string(&transcript.lines)?;
         let cached_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -127,14 +159,16 @@ impl CacheService {
 
     // List all cached transcripts
     pub async fn list_all(&self) -> Result<Vec<(String, String, String)>> {
-        let db_path = self.db_path.clone();
+        let pool = self.pool.clone();
 
-        tokio::task::spawn_blocking(move || Self::list_all_blocking(&db_path)).await?
+        tokio::task::spawn_blocking(move || Self::list_all_blocking(&pool)).await?
     }
 
     // Synchronous list operation (runs in blocking thread)
-    fn list_all_blocking(db_path: &PathBuf) -> Result<Vec<(String, String, String)>> {
-        let conn = Connection::open(db_path)?;
+    fn list_all_blocking(
+        pool: &Pool<SqliteConnectionManager>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = pool.get().context("Failed to get connection from pool")?;
 
         let mut stmt = conn
             .prepare("SELECT video_id, title, channel FROM transcripts ORDER BY cached_at DESC")?;
@@ -343,10 +377,19 @@ impl CacheService {
 
     fn add_status_columns(conn: &Connection) -> Result<()> {
         // Add new columns for status tracking
-        conn.execute("ALTER TABLE digests ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'", [])?;
+        conn.execute(
+            "ALTER TABLE digests ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+            [],
+        )?;
         conn.execute("ALTER TABLE digests ADD COLUMN error_message TEXT", [])?;
-        conn.execute("ALTER TABLE digests ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0", [])?;
-        conn.execute("ALTER TABLE digests ADD COLUMN last_attempted_at INTEGER", [])?;
+        conn.execute(
+            "ALTER TABLE digests ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        conn.execute(
+            "ALTER TABLE digests ADD COLUMN last_attempted_at INTEGER",
+            [],
+        )?;
         conn.execute("ALTER TABLE digests ADD COLUMN provider_used TEXT", [])?;
 
         // Migrate existing data: infer status from response content
@@ -495,7 +538,10 @@ impl CacheService {
 
     // Digest helpers
     pub fn list_recent_transcripts(&self, limit: usize) -> Result<Vec<DigestCandidate>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let mut stmt = conn.prepare(
             "SELECT t.video_id, t.title, t.channel, t.cached_at,
                     d.status, d.error_message, d.retry_count
@@ -528,7 +574,10 @@ impl CacheService {
     }
 
     pub fn list_pending_transcripts(&self) -> Result<Vec<DigestCandidate>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let mut stmt = conn.prepare(
             "SELECT t.video_id, t.title, t.channel, t.cached_at,
                     d.status, d.error_message, d.retry_count
@@ -561,7 +610,10 @@ impl CacheService {
     }
 
     pub fn list_all_transcripts(&self) -> Result<Vec<DigestCandidate>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let mut stmt = conn.prepare(
             "SELECT t.video_id, t.title, t.channel, t.cached_at,
                     d.status, d.error_message, d.retry_count
@@ -593,13 +645,11 @@ impl CacheService {
     }
 
     #[allow(dead_code)]
-    pub fn insert_digest_stub(
-        &self,
-        video_id: &str,
-        prompt: &str,
-        response: &str,
-    ) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+    pub fn insert_digest_stub(&self, video_id: &str, prompt: &str, response: &str) -> Result<()> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let created_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         conn.execute(
@@ -620,7 +670,10 @@ impl CacheService {
         provider: Option<&str>,
         prompt: Option<&str>,
     ) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         // Check if digest exists
@@ -671,7 +724,10 @@ impl CacheService {
     }
 
     pub fn increment_retry_count(&self, video_id: &str) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         conn.execute(
             "UPDATE digests SET retry_count = retry_count + 1 WHERE video_id = ?1",
@@ -683,7 +739,10 @@ impl CacheService {
 
     // Entity extraction methods
     pub fn get_digest_id(&self, video_id: &str) -> Result<i64> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let digest_id = conn.query_row(
             "SELECT id FROM digests WHERE video_id = ?1",
@@ -694,10 +753,18 @@ impl CacheService {
         Ok(digest_id)
     }
 
-    pub fn insert_entities(&self, digest_id: i64, video_id: &str, json_response: &str) -> Result<()> {
+    pub fn insert_entities(
+        &self,
+        digest_id: i64,
+        video_id: &str,
+        json_response: &str,
+    ) -> Result<()> {
         use serde_json::Value;
 
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         // Parse JSON response
@@ -745,7 +812,10 @@ impl CacheService {
     }
 
     pub fn mark_extraction_failed(&self, digest_id: i64, error: &str) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         conn.execute(
@@ -802,24 +872,28 @@ impl CacheService {
         }
     }
 
-    pub fn get_entities_for_date(&self, date: &str) -> Result<Vec<(String, String, String, String, String, String, String, Option<String>)>> {
-        let conn = Connection::open(&self.db_path)?;
+    pub fn get_entities_for_date(&self, date: &str) -> Result<Vec<EntityRow>> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let mut stmt = conn.prepare(
             "SELECT e.entity_normalized, e.entity_type, e.sentiment, e.context,
                     t.title, t.video_id, t.channel, t.upload_date
              FROM digest_entities e
              JOIN transcripts t ON e.video_id = t.video_id
-             WHERE t.upload_date = ?1
+             WHERE substr(t.upload_date, 1, 10) = ?1
                AND e.extraction_status = 'success'
-             ORDER BY e.entity_normalized, e.extracted_at DESC"
+             ORDER BY e.entity_normalized, e.extracted_at DESC",
         )?;
 
         let rows = stmt.query_map(params![date], |row| {
             Ok((
                 row.get(0)?, // entity_normalized
                 row.get(1)?, // entity_type
-                row.get::<_, Option<String>>(2)?.unwrap_or_else(|| "neutral".to_string()), // sentiment
+                row.get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| "neutral".to_string()), // sentiment
                 row.get(3)?, // context
                 row.get(4)?, // title
                 row.get(5)?, // video_id
@@ -838,8 +912,15 @@ impl CacheService {
 
     // Entity and daily summary caching methods
     #[allow(dead_code)]
-    pub fn get_entity_summary(&self, entity: &str, date: &str) -> Result<Option<(String, usize, String)>> {
-        let conn = Connection::open(&self.db_path)?;
+    pub fn get_entity_summary(
+        &self,
+        entity: &str,
+        date: &str,
+    ) -> Result<Option<(String, usize, String)>> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let result = conn
             .query_row(
@@ -851,7 +932,8 @@ impl CacheService {
                     Ok((
                         row.get(0)?, // summary_text
                         row.get(1)?, // mention_count
-                        row.get::<_, Option<String>>(2)?.unwrap_or_else(|| "neutral".to_string()), // sentiment_aggregate
+                        row.get::<_, Option<String>>(2)?
+                            .unwrap_or_else(|| "neutral".to_string()), // sentiment_aggregate
                     ))
                 },
             )
@@ -861,6 +943,7 @@ impl CacheService {
     }
 
     #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn store_entity_summary(
         &self,
         entity: &str,
@@ -871,7 +954,10 @@ impl CacheService {
         summary_text: &str,
         sentiment: Option<&str>,
     ) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         let digest_ids_json = serde_json::to_string(&digest_ids)?;
@@ -898,7 +984,10 @@ impl CacheService {
     }
 
     pub fn get_daily_summary(&self, date: &str) -> Result<Option<(String, i64)>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let result = conn
             .query_row(
@@ -921,7 +1010,10 @@ impl CacheService {
         digest_count: usize,
         video_count: usize,
     ) -> Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
 
         conn.execute(
@@ -942,7 +1034,10 @@ impl CacheService {
     }
 
     pub fn count_digests_since(&self, date: &str, timestamp: i64) -> Result<usize> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         // Parse date to Unix timestamps
         let start_ts = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -964,16 +1059,19 @@ impl CacheService {
         Ok(count as usize)
     }
 
-    pub fn get_digests_for_date(&self, date: &str) -> Result<Vec<(String, String, String, String, Option<String>)>> {
-        let conn = Connection::open(&self.db_path)?;
+    pub fn get_digests_for_date(&self, date: &str) -> Result<Vec<DigestRow>> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let mut stmt = conn.prepare(
             "SELECT d.video_id, t.title, t.channel, d.response, t.upload_date
              FROM digests d
              JOIN transcripts t ON d.video_id = t.video_id
-             WHERE t.upload_date = ?1
+             WHERE substr(t.upload_date, 1, 10) = ?1
                AND d.status = 'success'
-             ORDER BY d.created_at ASC"
+             ORDER BY d.created_at ASC",
         )?;
 
         let rows = stmt.query_map(params![date], |row| {
@@ -996,11 +1094,12 @@ impl CacheService {
 
     #[allow(dead_code)]
     pub fn get_all_summary_dates(&self) -> Result<Vec<String>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
-        let mut stmt = conn.prepare(
-            "SELECT date FROM daily_summaries ORDER BY date DESC"
-        )?;
+        let mut stmt = conn.prepare("SELECT date FROM daily_summaries ORDER BY date DESC")?;
 
         let rows = stmt.query_map(params![], |row| row.get(0))?;
 
@@ -1013,19 +1112,99 @@ impl CacheService {
     }
 
     /// Get all unique dates from transcripts that have successful digests
+    /// Returns dates in YYYY-MM-DD format (extracts date portion from ISO 8601 timestamps)
     pub fn get_all_dates_with_digests(&self) -> Result<Vec<String>> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
 
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.upload_date
+            "SELECT DISTINCT substr(t.upload_date, 1, 10) as date
              FROM transcripts t
              INNER JOIN digests d ON t.video_id = d.video_id
              WHERE t.upload_date IS NOT NULL
                AND d.status = 'success'
-             ORDER BY t.upload_date DESC"
+             ORDER BY date DESC",
         )?;
 
         let rows = stmt.query_map(params![], |row| row.get(0))?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+
+        Ok(results)
+    }
+
+    /// Get video IDs with old date format (date-only, no ISO 8601 timestamp)
+    /// Returns list of (video_id, old_upload_date)
+    pub fn get_videos_with_old_date_format(&self) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
+
+        let mut stmt = conn.prepare(
+            "SELECT video_id, upload_date
+             FROM transcripts
+             WHERE upload_date IS NOT NULL
+               AND upload_date NOT LIKE '%T%'",
+        )?;
+
+        let rows = stmt.query_map(params![], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+
+        Ok(results)
+    }
+
+    /// Update only the upload_date field for a video (migration helper)
+    pub fn update_upload_date(&self, video_id: &str, upload_date: &str) -> Result<()> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
+
+        conn.execute(
+            "UPDATE transcripts SET upload_date = ?1 WHERE video_id = ?2",
+            params![upload_date, video_id],
+        )?;
+
+        Ok(())
+    }
+
+    /// Get all digests with metadata (for export functionality)
+    /// Returns (video_id, title, channel, upload_date, digest_response)
+    pub fn get_all_digests_with_metadata(&self) -> Result<Vec<DigestMetadata>> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to get connection from pool")?;
+
+        let mut stmt = conn.prepare(
+            "SELECT d.video_id, t.title, t.channel, t.upload_date, d.response
+             FROM digests d
+             INNER JOIN transcripts t ON d.video_id = t.video_id
+             WHERE d.status = 'success'
+             ORDER BY t.upload_date DESC",
+        )?;
+
+        let rows = stmt.query_map(params![], |row| {
+            Ok((
+                row.get(0)?, // video_id
+                row.get(1)?, // title
+                row.get(2)?, // channel
+                row.get(3)?, // upload_date
+                row.get(4)?, // response
+            ))
+        })?;
 
         let mut results = Vec::new();
         for row in rows {

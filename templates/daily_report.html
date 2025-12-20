@@ -7,27 +7,77 @@
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
+        :root {
+            --bg-primary: #f6f8fa;
+            --bg-secondary: white;
+            --bg-tertiary: #f6f8fa;
+            --text-primary: #24292e;
+            --text-secondary: #586069;
+            --border-color: #e1e4e8;
+            --gradient-start: #667eea;
+            --gradient-end: #764ba2;
+            --link-color: #667eea;
+            --badge-bg: #e3f2fd;
+            --badge-text: #1976d2;
+            --bullish-bg: #e8f5e9;
+            --bullish-text: #2e7d32;
+            --bearish-bg: #ffebee;
+            --bearish-text: #c62828;
+            --neutral-bg: #f5f5f5;
+            --neutral-text: #616161;
+            --mixed-bg: #fff3e0;
+            --mixed-text: #e65100;
+            --shadow: rgba(0,0,0,0.1);
+            --hover-bg: rgba(102, 126, 234, 0.05);
+        }
+
+        [data-theme="dark"] {
+            --bg-primary: #0d1117;
+            --bg-secondary: #161b22;
+            --bg-tertiary: #21262d;
+            --text-primary: #c9d1d9;
+            --text-secondary: #8b949e;
+            --border-color: #30363d;
+            --gradient-start: #58a6ff;
+            --gradient-end: #1f6feb;
+            --link-color: #58a6ff;
+            --badge-bg: #1c2d41;
+            --badge-text: #58a6ff;
+            --bullish-bg: #1a2f1a;
+            --bullish-text: #3fb950;
+            --bearish-bg: #3a1a1a;
+            --bearish-text: #f85149;
+            --neutral-bg: #21262d;
+            --neutral-text: #8b949e;
+            --mixed-bg: #2d2419;
+            --mixed-text: #f0883e;
+            --shadow: rgba(0,0,0,0.3);
+            --hover-bg: rgba(88, 166, 255, 0.1);
+        }
+
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
             line-height: 1.6;
-            color: #24292e;
-            background: #f6f8fa;
+            color: var(--text-primary);
+            background: var(--bg-primary);
             padding: 2rem;
+            transition: background-color 0.3s ease, color 0.3s ease;
         }
 
         .container {
             max-width: 1200px;
             margin: 0 auto;
-            background: white;
+            background: var(--bg-secondary);
             border-radius: 8px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+            box-shadow: 0 1px 3px var(--shadow);
             overflow: hidden;
         }
 
         header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: linear-gradient(135deg, var(--gradient-start) 0%, var(--gradient-end) 100%);
             color: white;
             padding: 2rem;
+            position: relative;
         }
 
         header h1 {
@@ -50,15 +100,15 @@
 
         .section h2 {
             font-size: 1.5rem;
-            color: #667eea;
+            color: var(--link-color);
             margin-bottom: 1rem;
             padding-bottom: 0.5rem;
-            border-bottom: 2px solid #e1e4e8;
+            border-bottom: 2px solid var(--border-color);
         }
 
         .entity-card {
-            background: #f6f8fa;
-            border-left: 4px solid #667eea;
+            background: var(--bg-tertiary);
+            border-left: 4px solid var(--link-color);
             padding: 1.5rem;
             margin-bottom: 1.5rem;
             border-radius: 4px;
@@ -66,7 +116,7 @@
 
         .entity-card h3 {
             font-size: 1.25rem;
-            color: #24292e;
+            color: var(--text-primary);
             margin-bottom: 0.75rem;
         }
 
@@ -86,28 +136,28 @@
         }
 
         .badge.mentions {
-            background: #e3f2fd;
-            color: #1976d2;
+            background: var(--badge-bg);
+            color: var(--badge-text);
         }
 
         .badge.bullish {
-            background: #e8f5e9;
-            color: #2e7d32;
+            background: var(--bullish-bg);
+            color: var(--bullish-text);
         }
 
         .badge.bearish {
-            background: #ffebee;
-            color: #c62828;
+            background: var(--bearish-bg);
+            color: var(--bearish-text);
         }
 
         .badge.neutral {
-            background: #f5f5f5;
-            color: #616161;
+            background: var(--neutral-bg);
+            color: var(--neutral-text);
         }
 
         .badge.mixed {
-            background: #fff3e0;
-            color: #e65100;
+            background: var(--mixed-bg);
+            color: var(--mixed-text);
         }
 
         .video-list {
@@ -117,12 +167,12 @@
         .video-list strong {
             display: block;
             margin-bottom: 0.5rem;
-            color: #586069;
+            color: var(--text-secondary);
         }
 
         .video-item {
             padding: 0.75rem 0;
-            border-bottom: 1px solid #e1e4e8;
+            border-bottom: 1px solid var(--border-color);
         }
 
         .video-item:last-child {
@@ -130,7 +180,7 @@
         }
 
         .video-item a {
-            color: #667eea;
+            color: var(--link-color);
             text-decoration: none;
             font-weight: 500;
         }
@@ -140,7 +190,7 @@
         }
 
         .video-item .channel {
-            color: #586069;
+            color: var(--text-secondary);
             font-size: 0.9rem;
             margin-left: 0.5rem;
         }
@@ -172,7 +222,7 @@
             display: inline-block;
             margin-right: 0.5rem;
             transition: transform 0.2s;
-            color: #667eea;
+            color: var(--link-color);
             font-size: 0.8rem;
             flex-shrink: 0;
         }
@@ -182,7 +232,7 @@
         }
 
         .video-digest summary:hover {
-            background-color: rgba(102, 126, 234, 0.05);
+            background-color: var(--hover-bg);
         }
 
         .video-info {
@@ -195,7 +245,7 @@
 
         .video-date {
             flex-shrink: 0;
-            color: #586069;
+            color: var(--text-secondary);
             font-size: 0.85rem;
             font-weight: normal;
             margin-left: auto;
@@ -212,8 +262,8 @@
             margin-top: 1rem;
             margin-left: 1.5rem;
             padding: 1rem;
-            background: white;
-            border-left: 3px solid #667eea;
+            background: var(--bg-secondary);
+            border-left: 3px solid var(--link-color);
             line-height: 1.8;
         }
 
@@ -222,7 +272,7 @@
         }
 
         .digest-content strong {
-            color: #24292e;
+            color: var(--text-primary);
         }
 
         .digest-content ul {
@@ -236,11 +286,42 @@
         }
 
         footer {
-            background: #f6f8fa;
+            background: var(--bg-tertiary);
             padding: 1.5rem 2rem;
             text-align: center;
-            color: #586069;
+            color: var(--text-secondary);
             font-size: 0.85rem;
+        }
+
+        /* Theme toggle button */
+        .theme-toggle {
+            position: absolute;
+            top: 2rem;
+            right: 2rem;
+            background: rgba(255, 255, 255, 0.2);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 20px;
+            padding: 0.5rem 1rem;
+            cursor: pointer;
+            color: white;
+            font-size: 0.9rem;
+            transition: all 0.3s ease;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .theme-toggle:hover {
+            background: rgba(255, 255, 255, 0.3);
+            transform: translateY(-2px);
+        }
+
+        .theme-toggle:active {
+            transform: translateY(0);
+        }
+
+        .theme-icon {
+            font-size: 1.2rem;
         }
 
         @media (max-width: 768px) {
@@ -265,6 +346,10 @@
 <body>
     <div class="container">
         <header>
+            <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
+                <span class="theme-icon" id="themeIcon">🌙</span>
+                <span id="themeText">Dark</span>
+            </button>
             <h1>Daily Summary: {{DATE}}</h1>
             <div class="meta">Generated on {{GENERATED_AT}} | {{ENTITY_COUNT}} entities | {{VIDEO_COUNT}} videos</div>
         </header>
@@ -283,6 +368,63 @@
     </div>
 
     <script>
+        // Theme management
+        function getPreferredTheme() {
+            // Check localStorage first
+            const stored = localStorage.getItem('theme');
+            if (stored) {
+                return stored;
+            }
+
+            // Fall back to system preference
+            if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+                return 'dark';
+            }
+
+            return 'light';
+        }
+
+        function setTheme(theme) {
+            document.documentElement.setAttribute('data-theme', theme);
+            localStorage.setItem('theme', theme);
+            updateThemeButton(theme);
+        }
+
+        function updateThemeButton(theme) {
+            const icon = document.getElementById('themeIcon');
+            const text = document.getElementById('themeText');
+
+            if (theme === 'dark') {
+                icon.textContent = '☀️';
+                text.textContent = 'Light';
+            } else {
+                icon.textContent = '🌙';
+                text.textContent = 'Dark';
+            }
+        }
+
+        function toggleTheme() {
+            const current = document.documentElement.getAttribute('data-theme');
+            const newTheme = current === 'dark' ? 'light' : 'dark';
+            setTheme(newTheme);
+        }
+
+        // Initialize theme on page load
+        (function initTheme() {
+            const theme = getPreferredTheme();
+            setTheme(theme);
+        })();
+
+        // Listen for system theme changes
+        if (window.matchMedia) {
+            window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
+                // Only auto-switch if user hasn't manually set a preference
+                if (!localStorage.getItem('theme')) {
+                    setTheme(e.matches ? 'dark' : 'light');
+                }
+            });
+        }
+
         // Convert all time elements to relative time format
         function formatRelativeTime(dateString) {
             if (!dateString) return '';
@@ -309,6 +451,7 @@
 
         // Update all time elements on page load
         document.addEventListener('DOMContentLoaded', function() {
+            // Initialize relative time display
             const timeElements = document.querySelectorAll('time.video-date');
             timeElements.forEach(function(el) {
                 const datetime = el.getAttribute('datetime');
@@ -316,6 +459,12 @@
                     el.textContent = formatRelativeTime(datetime);
                 }
             });
+
+            // Attach theme toggle listener
+            const themeToggle = document.getElementById('themeToggle');
+            if (themeToggle) {
+                themeToggle.addEventListener('click', toggleTheme);
+            }
         });
     </script>
 </body>

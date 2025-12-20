@@ -12,7 +12,9 @@ pub enum Command {
     Batch,
     Digest { mode: DigestMode },
     Summary { date: Option<String> },
-    Generate { mode: GenerateMode },
+    Report { mode: GenerateMode },
+    Migrate,
+    Export { mode: ExportMode },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +27,14 @@ pub enum DigestMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GenerateMode {
     Daily { date: Option<String> },
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportMode {
+    Daily { date: Option<String> },
+    Weekly { date: Option<String> },  // Week containing this date
+    Monthly { date: Option<String> }, // Month containing this date
     All,
 }
 
@@ -113,9 +123,9 @@ impl CommandParser {
                 };
                 Ok(Command::Summary { date })
             }
-            "generate" => {
+            "report" => {
                 if parts.len() < 2 {
-                    return Err(anyhow!("Usage: /generate <daily|all> [date]"));
+                    return Err(anyhow!("Usage: /report <daily|all> [date]"));
                 }
                 let mode = match parts[1] {
                     "daily" => {
@@ -128,13 +138,61 @@ impl CommandParser {
                     }
                     "all" => {
                         if parts.len() > 2 {
-                            return Err(anyhow!("Usage: /generate all (no date argument)"));
+                            return Err(anyhow!("Usage: /report all (no date argument)"));
                         }
                         GenerateMode::All
                     }
-                    _ => return Err(anyhow!("Usage: /generate <daily|all> [date]")),
+                    _ => return Err(anyhow!("Usage: /report <daily|all> [date]")),
                 };
-                Ok(Command::Generate { mode })
+                Ok(Command::Report { mode })
+            }
+            "migrate" => {
+                if parts.len() > 1 {
+                    return Err(anyhow!("Usage: /migrate (no arguments)"));
+                }
+                Ok(Command::Migrate)
+            }
+            "export" => {
+                // /export [daily|weekly|monthly|all] [date]
+                // Default to 'all' if no mode specified
+                let mode = if parts.len() < 2 {
+                    ExportMode::All
+                } else {
+                    match parts[1] {
+                        "daily" => {
+                            let date = if parts.len() > 2 {
+                                Some(parts[2].to_string())
+                            } else {
+                                None
+                            };
+                            ExportMode::Daily { date }
+                        }
+                        "weekly" => {
+                            let date = if parts.len() > 2 {
+                                Some(parts[2].to_string())
+                            } else {
+                                None
+                            };
+                            ExportMode::Weekly { date }
+                        }
+                        "monthly" => {
+                            let date = if parts.len() > 2 {
+                                Some(parts[2].to_string())
+                            } else {
+                                None
+                            };
+                            ExportMode::Monthly { date }
+                        }
+                        "all" => {
+                            if parts.len() > 2 {
+                                return Err(anyhow!("Usage: /export all (no date argument)"));
+                            }
+                            ExportMode::All
+                        }
+                        _ => return Err(anyhow!("Usage: /export [daily|weekly|monthly|all] [date]")),
+                    }
+                };
+                Ok(Command::Export { mode })
             }
             cmd => Err(anyhow!(
                 "Unknown command: /{}. Type /help for available commands.",
@@ -398,10 +456,7 @@ mod tests {
     fn test_summary_default() {
         let result = CommandParser::parse("/summary");
         assert!(result.is_ok());
-        assert_eq!(
-            result.unwrap(),
-            Command::Summary { date: None }
-        );
+        assert_eq!(result.unwrap(), Command::Summary { date: None });
     }
 
     #[test]
@@ -417,24 +472,24 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_daily_default() {
-        let result = CommandParser::parse("/generate daily");
+    fn test_report_daily_default() {
+        let result = CommandParser::parse("/report daily");
         assert!(result.is_ok());
         assert_eq!(
             result.unwrap(),
-            Command::Generate {
+            Command::Report {
                 mode: GenerateMode::Daily { date: None }
             }
         );
     }
 
     #[test]
-    fn test_generate_daily_with_date() {
-        let result = CommandParser::parse("/generate daily 2025-12-18");
+    fn test_report_daily_with_date() {
+        let result = CommandParser::parse("/report daily 2025-12-18");
         assert!(result.is_ok());
         assert_eq!(
             result.unwrap(),
-            Command::Generate {
+            Command::Report {
                 mode: GenerateMode::Daily {
                     date: Some("2025-12-18".to_string())
                 }
@@ -443,24 +498,24 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_all() {
-        let result = CommandParser::parse("/generate all");
+    fn test_report_all() {
+        let result = CommandParser::parse("/report all");
         assert!(result.is_ok());
         assert_eq!(
             result.unwrap(),
-            Command::Generate {
+            Command::Report {
                 mode: GenerateMode::All
             }
         );
     }
 
     #[test]
-    fn test_generate_usage_error() {
-        let result = CommandParser::parse("/generate");
+    fn test_report_usage_error() {
+        let result = CommandParser::parse("/report");
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Usage: /generate <daily|all> [date]"
+            "Usage: /report <daily|all> [date]"
         );
     }
 }

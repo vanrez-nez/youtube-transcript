@@ -19,10 +19,7 @@ pub fn strip_emoticons(text: &str) -> String {
     let cleaned = regex.replace_all(text, "");
 
     // Trim and normalize whitespace (replace multiple spaces with single space)
-    cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

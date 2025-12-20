@@ -1,7 +1,7 @@
 // App state machine and update logic
 // Implements The Elm Architecture (TEA) pattern
 
-use crate::commands::{DigestMode as CmdDigestMode, GenerateMode};
+use crate::commands::{DigestMode as CmdDigestMode, ExportMode, GenerateMode};
 use crate::models::{
     search::SearchResult,
     state::{AppState, DigestCandidate, DigestMode, DigestStatus},
@@ -38,9 +38,16 @@ pub enum Message {
     },
 
     // Summary flow
-    ExecuteSummaryCommand { date: String },
-    SummaryLoaded { date: String, summary: String },
-    SummaryGenerationComplete { date: String },
+    ExecuteSummaryCommand {
+        date: String,
+    },
+    SummaryLoaded {
+        date: String,
+        summary: String,
+    },
+    SummaryGenerationComplete {
+        date: String,
+    },
 
     // Main menu
     // SelectMainMenuOption(usize), // DEPRECATED - replaced by command bar
@@ -75,10 +82,9 @@ pub enum Message {
     // Cache list
     CacheListLoaded(Vec<(String, String, String)>), // (video_id, channel, title)
 
-    // Export
+    // Export (old single-transcript export - not yet implemented)
     InitiateExport,
     ConfirmExport(PathBuf),
-    ExportComplete,
 
     // Digest
     DigestCandidatesLoaded {
@@ -97,11 +103,23 @@ pub enum Message {
     DigestComplete(usize),
 
     // Generate HTML reports
-    ExecuteGenerateCommand(GenerateMode),
-    GenerateComplete {
+    ExecuteReportCommand(GenerateMode),
+    ReportComplete {
         mode: String,
         count: usize,
         path: String,
+    },
+
+    // Migration
+    ExecuteMigrateCommand,
+    MigrationComplete {
+        updated_count: usize,
+    },
+
+    // Export
+    ExecuteExportCommand(ExportMode),
+    ExportComplete {
+        filename: String,
     },
 
     // Navigation
@@ -119,7 +137,7 @@ pub enum Message {
 #[derive(Debug)]
 pub enum UpdateResult {
     Continue,
-    Action(Action),
+    Action(Box<Action>),
     Quit,
 }
 
@@ -144,8 +162,16 @@ pub enum Action {
         mode: CmdDigestMode,
         selected_ids: Vec<String>,
     },
-    GenerateDailySummary { date: String },
-    GenerateHtmlReport { mode: GenerateMode },
+    GenerateDailySummary {
+        date: String,
+    },
+    GenerateHtmlReport {
+        mode: GenerateMode,
+    },
+    MigrateDates,
+    ExportDigests {
+        mode: ExportMode,
+    },
 }
 
 pub struct App {
@@ -298,10 +324,17 @@ impl App {
                                     let date_str = date.unwrap_or_else(|| {
                                         chrono::Local::now().format("%Y-%m-%d").to_string()
                                     });
-                                    return self.update(Message::ExecuteSummaryCommand { date: date_str });
+                                    return self
+                                        .update(Message::ExecuteSummaryCommand { date: date_str });
                                 }
-                                Command::Generate { mode } => {
-                                    return self.update(Message::ExecuteGenerateCommand(mode));
+                                Command::Report { mode } => {
+                                    return self.update(Message::ExecuteReportCommand(mode));
+                                }
+                                Command::Migrate => {
+                                    return self.update(Message::ExecuteMigrateCommand);
+                                }
+                                Command::Export { mode } => {
+                                    return self.update(Message::ExecuteExportCommand(mode));
                                 }
                             }
                         }
@@ -318,7 +351,7 @@ impl App {
                     message: "Searching YouTube...".to_string(),
                     progress: None,
                 };
-                UpdateResult::Action(Action::Search(query))
+                UpdateResult::Action(Box::new(Action::Search(query)))
             }
 
             Message::ExecuteChannelCommand { identifier, limit } => {
@@ -329,7 +362,7 @@ impl App {
                     message: "Resolving channel...".to_string(),
                     progress: None,
                 };
-                UpdateResult::Action(Action::ResolveChannel(identifier))
+                UpdateResult::Action(Box::new(Action::ResolveChannel(identifier)))
             }
 
             Message::ShowHelp => {
@@ -342,7 +375,7 @@ impl App {
                     message: "Loading cached transcripts...".to_string(),
                     progress: None,
                 };
-                UpdateResult::Action(Action::LoadCacheList)
+                UpdateResult::Action(Box::new(Action::LoadCacheList))
             }
 
             Message::ExecuteBatchCommand => {
@@ -362,7 +395,7 @@ impl App {
                             .collect();
 
                         self.state = AppState::BatchProcessing { channels };
-                        UpdateResult::Action(Action::BatchFetch(config.channels))
+                        UpdateResult::Action(Box::new(Action::BatchFetch(config.channels)))
                     }
                     Err(e) => {
                         self.state = AppState::CommandBar {
@@ -398,19 +431,19 @@ impl App {
 
                         match mode {
                             CmdDigestMode::All => {
-                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                UpdateResult::Action(Box::new(Action::LoadDigestCandidates {
                                     mode: CmdDigestMode::All,
-                                });
+                                }))
                             }
                             CmdDigestMode::Interactive => {
-                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                UpdateResult::Action(Box::new(Action::LoadDigestCandidates {
                                     mode: CmdDigestMode::Interactive,
-                                });
+                                }))
                             }
                             CmdDigestMode::Force => {
-                                return UpdateResult::Action(Action::LoadDigestCandidates {
+                                UpdateResult::Action(Box::new(Action::LoadDigestCandidates {
                                     mode: CmdDigestMode::Force,
-                                });
+                                }))
                             }
                         }
                     }
@@ -558,10 +591,10 @@ impl App {
                         current_video_id: String::new(),
                         current_title: "Preparing...".to_string(),
                     };
-                    return UpdateResult::Action(Action::StartDigest {
+                    return UpdateResult::Action(Box::new(Action::StartDigest {
                         mode: CmdDigestMode::All,
                         selected_ids: ids_clone,
-                    });
+                    }));
                 }
                 UpdateResult::Continue
             }
@@ -588,10 +621,10 @@ impl App {
                         current_video_id: String::new(),
                         current_title: "Preparing...".to_string(),
                     };
-                    return UpdateResult::Action(Action::StartDigest {
+                    return UpdateResult::Action(Box::new(Action::StartDigest {
                         mode: CmdDigestMode::Interactive,
                         selected_ids,
-                    });
+                    }));
                 }
                 UpdateResult::Continue
             }
@@ -629,7 +662,7 @@ impl App {
                     message: format!("Generating summary for {}...", date),
                     progress: None,
                 };
-                UpdateResult::Action(Action::GenerateDailySummary { date })
+                UpdateResult::Action(Box::new(Action::GenerateDailySummary { date }))
             }
 
             Message::SummaryLoaded { date, summary } => {
@@ -648,7 +681,7 @@ impl App {
                 UpdateResult::Continue
             }
 
-            Message::ExecuteGenerateCommand(mode) => {
+            Message::ExecuteReportCommand(mode) => {
                 let message = match &mode {
                     GenerateMode::Daily { date } => {
                         let date_str = date.as_deref().unwrap_or("today");
@@ -660,16 +693,75 @@ impl App {
                     message,
                     progress: None,
                 };
-                UpdateResult::Action(Action::GenerateHtmlReport { mode })
+                UpdateResult::Action(Box::new(Action::GenerateHtmlReport { mode }))
             }
 
-            Message::GenerateComplete { mode: _, count, path } => {
+            Message::ReportComplete {
+                mode: _,
+                count,
+                path,
+            } => {
                 self.state = AppState::CommandBar {
                     input: String::new(),
                     error_message: Some(format!(
                         "✓ Generated {} HTML report(s) in {}",
                         count, path
                     )),
+                };
+                UpdateResult::Continue
+            }
+
+            Message::ExecuteMigrateCommand => {
+                self.state = AppState::Loading {
+                    message: "Migrating old date formats to ISO 8601...".to_string(),
+                    progress: None,
+                };
+                UpdateResult::Action(Box::new(Action::MigrateDates))
+            }
+
+            Message::MigrationComplete { updated_count } => {
+                let message = if updated_count > 0 {
+                    format!(
+                        "✓ Migration complete: updated {} video(s) with correct timestamps",
+                        updated_count
+                    )
+                } else {
+                    "✓ Migration complete: all dates already in correct format".to_string()
+                };
+                self.state = AppState::CommandBar {
+                    input: String::new(),
+                    error_message: Some(message),
+                };
+                UpdateResult::Continue
+            }
+
+            Message::ExecuteExportCommand(mode) => {
+                let message = match &mode {
+                    ExportMode::Daily { date } => {
+                        let date_str = date.as_deref().unwrap_or("today");
+                        format!("Exporting digests for {}...", date_str)
+                    }
+                    ExportMode::Weekly { date } => {
+                        let date_str = date.as_deref().unwrap_or("this week");
+                        format!("Exporting digests for week of {}...", date_str)
+                    }
+                    ExportMode::Monthly { date } => {
+                        let date_str = date.as_deref().unwrap_or("this month");
+                        format!("Exporting digests for {}...", date_str)
+                    }
+                    ExportMode::All => "Exporting all digests...".to_string(),
+                };
+                self.state = AppState::Loading {
+                    message,
+                    progress: None,
+                };
+                UpdateResult::Action(Box::new(Action::ExportDigests { mode }))
+            }
+
+            Message::ExportComplete { filename } => {
+                self.state = AppState::CommandBar {
+                    input: String::new(),
+                    error_message: Some(format!("✓ Exported to {}", filename)),
                 };
                 UpdateResult::Continue
             }
@@ -689,7 +781,7 @@ impl App {
                         message: "Searching YouTube...".to_string(),
                         progress: None,
                     };
-                    UpdateResult::Action(Action::Search(self.search_query.clone()))
+                    UpdateResult::Action(Box::new(Action::Search(self.search_query.clone())))
                 } else {
                     UpdateResult::Continue
                 }
@@ -896,7 +988,7 @@ impl App {
                             progress: Some((0, video_ids.len())),
                         };
 
-                        return UpdateResult::Action(Action::FetchTranscripts(video_ids));
+                        return UpdateResult::Action(Box::new(Action::FetchTranscripts(video_ids)));
                     }
                 }
                 UpdateResult::Continue
@@ -982,7 +1074,7 @@ impl App {
                             message: "Resolving channel...".to_string(),
                             progress: None,
                         };
-                        return UpdateResult::Action(Action::ResolveChannel(input_clone));
+                        return UpdateResult::Action(Box::new(Action::ResolveChannel(input_clone)));
                     }
                 }
                 UpdateResult::Continue
@@ -997,10 +1089,10 @@ impl App {
                     progress: None,
                 };
 
-                UpdateResult::Action(Action::FetchChannelVideos {
+                UpdateResult::Action(Box::new(Action::FetchChannelVideos {
                     channel_id,
                     max_results,
-                })
+                }))
             }
 
             Message::SubmitVideoLimit => {
@@ -1019,10 +1111,10 @@ impl App {
                         progress: None,
                     };
 
-                    return UpdateResult::Action(Action::FetchChannelVideos {
+                    return UpdateResult::Action(Box::new(Action::FetchChannelVideos {
                         channel_id: channel_id_clone,
                         max_results,
-                    });
+                    }));
                 }
                 UpdateResult::Continue
             }
@@ -1047,7 +1139,9 @@ impl App {
                         progress: Some((0, video_items.len())),
                     };
 
-                    return UpdateResult::Action(Action::FetchAllTranscripts(video_items));
+                    return UpdateResult::Action(Box::new(Action::FetchAllTranscripts(
+                        video_items,
+                    )));
                 }
                 UpdateResult::Continue
             }

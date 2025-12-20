@@ -162,18 +162,21 @@ impl LLMService {
         transcript_text: &str,
     ) -> Result<String> {
         // Construct the full prompt by combining template with transcript
-        let prompt = format!(
-            "{}\n\n# TRANSCRIPT\n\n{}",
-            template, transcript_text
-        );
+        let prompt = format!("{}\n\n# TRANSCRIPT\n\n{}", template, transcript_text);
 
         match provider.to_lowercase().as_str() {
-            "openai" => self.call_openai(model, max_tokens, temperature, &prompt).await,
+            "openai" => {
+                self.call_openai(model, max_tokens, temperature, &prompt)
+                    .await
+            }
             "anthropic" | "claude" => {
                 self.call_anthropic(model, max_tokens, temperature, &prompt)
                     .await
             }
-            "groq" => self.call_groq(model, max_tokens, temperature, &prompt).await,
+            "groq" => {
+                self.call_groq(model, max_tokens, temperature, &prompt)
+                    .await
+            }
             _ => Err(anyhow::anyhow!("Unknown provider: {}", provider)),
         }
     }
@@ -426,11 +429,7 @@ impl LLMService {
 
             if !status.is_success() {
                 let error_text = response.text().await.unwrap_or_default();
-                return Err(anyhow::anyhow!(
-                    "Groq API error {}: {}",
-                    status,
-                    error_text
-                ));
+                return Err(anyhow::anyhow!("Groq API error {}: {}", status, error_text));
             }
 
             let response_data: OpenAIResponse = response

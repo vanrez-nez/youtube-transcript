@@ -5,6 +5,27 @@ use anyhow::Result;
 use pulldown_cmark::{html, Parser};
 use std::collections::{HashMap, HashSet};
 
+// Type aliases for complex tuples
+type EntityRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+type EntityMention = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
 pub struct HtmlGenerator {
     templates: HashMap<String, String>,
 }
@@ -33,23 +54,40 @@ impl HtmlGenerator {
     pub fn generate_daily_report(
         &self,
         date: &str,
-        entities: Vec<(String, String, String, String, String, String, String, Option<String>)>,
+        entities: Vec<EntityRow>,
         digests: Vec<(String, String, String, String, Option<String>)>,
     ) -> Result<String> {
         // Create a digest lookup map by video_id (with upload_date)
-        let mut digest_map: HashMap<String, (String, String, String, Option<String>)> = HashMap::new();
+        let mut digest_map: HashMap<String, (String, String, String, Option<String>)> =
+            HashMap::new();
         for (video_id, title, channel, response, upload_date) in digests {
             digest_map.insert(video_id, (title, channel, response, upload_date));
         }
 
         // Group entities by normalized name (same as main.rs summary generation)
-        let mut entity_groups: HashMap<String, Vec<(String, String, String, String, String, String, Option<String>)>> =
-            HashMap::new();
+        let mut entity_groups: HashMap<String, Vec<EntityMention>> = HashMap::new();
 
-        for (_entity_norm, entity_type, sentiment, context, title, video_id, channel, upload_date) in &entities {
+        for (
+            _entity_norm,
+            entity_type,
+            sentiment,
+            context,
+            title,
+            video_id,
+            channel,
+            upload_date,
+        ) in &entities
+        {
             entity_groups
-                .entry(entities.iter().find(|e| e.1 == *entity_type).unwrap().0.clone())
-                .or_insert_with(Vec::new)
+                .entry(
+                    entities
+                        .iter()
+                        .find(|e| e.1 == *entity_type)
+                        .unwrap()
+                        .0
+                        .clone(),
+                )
+                .or_default()
                 .push((
                     entity_type.clone(),
                     sentiment.clone(),
@@ -63,11 +101,18 @@ impl HtmlGenerator {
 
         // Actually group by entity_normalized properly
         entity_groups.clear();
-        for (entity_norm, entity_type, sentiment, context, title, video_id, channel, upload_date) in entities {
-            entity_groups
-                .entry(entity_norm)
-                .or_insert_with(Vec::new)
-                .push((entity_type, sentiment, context, title, video_id, channel, upload_date));
+        for (entity_norm, entity_type, sentiment, context, title, video_id, channel, upload_date) in
+            entities
+        {
+            entity_groups.entry(entity_norm).or_default().push((
+                entity_type,
+                sentiment,
+                context,
+                title,
+                video_id,
+                channel,
+                upload_date,
+            ));
         }
 
         // Sort entities by mention count (descending)
@@ -89,9 +134,7 @@ impl HtmlGenerator {
             ("DATE", date.to_string()),
             (
                 "GENERATED_AT",
-                chrono::Local::now()
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string(),
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             ),
             ("ENTITY_COUNT", entity_groups.len().to_string()),
             ("VIDEO_COUNT", video_count.to_string()),
@@ -104,7 +147,7 @@ impl HtmlGenerator {
     fn generate_entity_card(
         &self,
         entity: &str,
-        mentions: &[(String, String, String, String, String, String, Option<String>)],
+        mentions: &[EntityMention],
         digest_map: &HashMap<String, (String, String, String, Option<String>)>,
     ) -> Result<String> {
         // Build sentiment counts
@@ -122,12 +165,16 @@ impl HtmlGenerator {
         for (_, _, _, title, video_id, channel, upload_date) in mentions.iter() {
             if seen_videos.insert(video_id.clone()) {
                 // Use upload_date from mentions if available, otherwise try digest_map
-                let final_upload_date = upload_date.as_ref()
+                let final_upload_date = upload_date
+                    .as_ref()
                     .or_else(|| digest_map.get(video_id).and_then(|(_, _, _, d)| d.as_ref()));
 
                 // Format date for time tag
                 let time_tag = if let Some(date) = final_upload_date {
-                    format!(r#"<time class="video-date" datetime="{}">{}</time>"#, date, date)
+                    format!(
+                        r#"<time class="video-date" datetime="{}">{}</time>"#,
+                        date, date
+                    )
                 } else {
                     String::new()
                 };
@@ -256,10 +303,7 @@ impl HtmlGenerator {
     }
 
     /// Count unique videos across all entity mentions
-    fn count_unique_videos(
-        &self,
-        entity_groups: &HashMap<String, Vec<(String, String, String, String, String, String, Option<String>)>>,
-    ) -> usize {
+    fn count_unique_videos(&self, entity_groups: &HashMap<String, Vec<EntityMention>>) -> usize {
         let mut unique_videos = HashSet::new();
         for mentions in entity_groups.values() {
             for (_, _, _, _, video_id, _, _) in mentions {
