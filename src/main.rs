@@ -1150,10 +1150,8 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                 );
 
                 // Extract video IDs
-                let video_ids: Vec<String> = videos_to_migrate
-                    .iter()
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                let video_ids: Vec<String> =
+                    videos_to_migrate.iter().map(|(id, _)| id.clone()).collect();
 
                 // Fetch published dates from YouTube API
                 let published_dates = match youtube_service.fetch_published_dates(&video_ids).await
@@ -1185,11 +1183,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                                 );
                             }
                             Err(e) => {
-                                tracing::warn!(
-                                    "Failed to update {} in database: {}",
-                                    video_id,
-                                    e
-                                );
+                                tracing::warn!("Failed to update {} in database: {}", video_id, e);
                             }
                         }
                     } else {
@@ -1267,16 +1261,17 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     crate::commands::ExportMode::Weekly { date } => {
                         // Get week containing the date (or current week)
                         let target_date = if let Some(d) = date {
-                            NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or_else(|_| {
-                                chrono::Local::now().naive_local().date()
-                            })
+                            NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                                .unwrap_or_else(|_| chrono::Local::now().naive_local().date())
                         } else {
                             chrono::Local::now().naive_local().date()
                         };
 
                         // Get Monday of the week
                         let week_start = target_date
-                            - chrono::Duration::days(target_date.weekday().num_days_from_monday() as i64);
+                            - chrono::Duration::days(
+                                target_date.weekday().num_days_from_monday() as i64
+                            );
                         let week_end = week_start + chrono::Duration::days(6);
 
                         all_digests
@@ -1320,7 +1315,9 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
 
                 if filtered_digests.is_empty() {
                     let _ = tx
-                        .send(app::Message::Error("No digests found for selected period.".to_string()))
+                        .send(app::Message::Error(
+                            "No digests found for selected period.".to_string(),
+                        ))
                         .await;
                     return;
                 }
@@ -1382,8 +1379,10 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     for (video_id, title, channel, response) in digests {
                         markdown.push_str(&format!("### {}\n\n", title));
                         markdown.push_str(&format!("**Channel:** {}\n\n", channel));
-                        markdown
-                            .push_str(&format!("**Video:** https://youtube.com/watch?v={}\n\n", video_id));
+                        markdown.push_str(&format!(
+                            "**Video:** https://youtube.com/watch?v={}\n\n",
+                            video_id
+                        ));
                         markdown.push_str(&format!("{}\n\n", response));
                         markdown.push_str("---\n\n");
                     }
@@ -1439,9 +1438,7 @@ fn spawn_action(action: Action, tx: mpsc::Sender<app::Message>) {
                     return;
                 }
 
-                let _ = tx
-                    .send(app::Message::ExportComplete { filename })
-                    .await;
+                let _ = tx.send(app::Message::ExportComplete { filename }).await;
             }
         }
     });

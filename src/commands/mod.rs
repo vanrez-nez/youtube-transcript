@@ -189,7 +189,9 @@ impl CommandParser {
                             }
                             ExportMode::All
                         }
-                        _ => return Err(anyhow!("Usage: /export [daily|weekly|monthly|all] [date]")),
+                        _ => {
+                            return Err(anyhow!("Usage: /export [daily|weekly|monthly|all] [date]"))
+                        }
                     }
                 };
                 Ok(Command::Export { mode })

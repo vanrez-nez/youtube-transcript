@@ -1153,9 +1153,7 @@ impl CacheService {
                AND upload_date NOT LIKE '%T%'",
         )?;
 
-        let rows = stmt.query_map(params![], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+        let rows = stmt.query_map(params![], |row| Ok((row.get(0)?, row.get(1)?)))?;
 
         let mut results = Vec::new();
         for row in rows {
