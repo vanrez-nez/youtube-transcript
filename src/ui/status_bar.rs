@@ -10,7 +10,7 @@ use ratatui::{
 
 pub fn render(f: &mut Frame, area: Rect, state: &AppState) {
     let keybindings = match state {
-        AppState::CommandBar { .. } => "[Enter: Submit] [q: Quit]",
+        AppState::CommandBar(_) => "[Enter: Submit] [↑/↓: Navigate suggestions] [q: Quit]",
         // AppState::MainMenu { .. } => "[↑/↓: Navigate] [Enter: Select] [q: Quit]",
         AppState::SearchInput => "[Enter: Search] [Esc: Back] [q: Quit]",
         AppState::SearchResults { .. } => "[Space: Select] [Enter: Fetch] [Esc: Back] [q: Quit]",

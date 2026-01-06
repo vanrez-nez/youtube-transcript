@@ -41,6 +41,39 @@ pub enum ExportMode {
 pub struct CommandParser;
 
 impl CommandParser {
+    /// Returns all available commands with their syntax
+    pub fn all_commands() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("/search <query>", "Search for videos"),
+            ("/channel <identifier> [limit]", "Fetch videos from channel"),
+            ("/list", "List cached videos"),
+            ("/help", "Show help"),
+            ("/batch", "Batch process videos"),
+            ("/digest <all|interactive|force>", "Generate digests"),
+            ("/summary [date]", "View daily summary"),
+            ("/report <daily|all> [date]", "Generate reports"),
+            ("/migrate", "Migrate date formats"),
+            (
+                "/export [daily|weekly|monthly|all] [date]",
+                "Export digests",
+            ),
+        ]
+    }
+
+    /// Filter commands based on partial input
+    pub fn suggest_commands(input: &str) -> Vec<String> {
+        if !input.starts_with('/') {
+            return vec![];
+        }
+
+        let query = input[1..].to_lowercase();
+        Self::all_commands()
+            .into_iter()
+            .filter(|(cmd, _)| cmd[1..].starts_with(&query))
+            .map(|(cmd, desc)| format!("{} - {}", cmd, desc))
+            .collect()
+    }
+
     pub fn parse(input: &str) -> Result<Command> {
         let input = input.trim();
 

@@ -14,7 +14,7 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Message {
     }
 
     match state {
-        AppState::CommandBar { .. } => handle_command_bar_keys(key),
+        AppState::CommandBar(_) => handle_command_bar_keys(key),
         // AppState::MainMenu { .. } => handle_main_menu_keys(key),
         AppState::SearchInput => handle_search_input_keys(key),
         AppState::SearchResults { .. } => handle_search_results_keys(key),
@@ -39,6 +39,9 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Message {
 fn handle_command_bar_keys(key: KeyEvent) -> Message {
     match key.code {
         KeyCode::Enter => Message::SubmitCommand,
+        KeyCode::Down => Message::SelectNextSuggestion,
+        KeyCode::Up => Message::SelectPrevSuggestion,
+        KeyCode::Tab => Message::AcceptSuggestion,
         KeyCode::Backspace => Message::KeyPress(key), // Handled in app.rs update
         KeyCode::Char(_) => Message::KeyPress(key),
         _ => Message::KeyPress(key),

@@ -19,6 +19,9 @@ pub enum Message {
     // Command bar
     UpdateCommandInput(String),
     SubmitCommand,
+    SelectNextSuggestion,
+    SelectPrevSuggestion,
+    AcceptSuggestion,
     ExecuteSearchCommand(String),
     ExecuteChannelCommand {
         identifier: String,
@@ -183,10 +186,7 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         Self {
-            state: AppState::CommandBar {
-                input: String::new(),
-                error_message: None,
-            },
+            state: AppState::CommandBar(crate::models::state::CommandBar::new()),
             search_query: String::new(),
             channel_video_limit: None,
         }
@@ -201,18 +201,21 @@ impl App {
 
                 match &mut self.state {
                     // Handle character input for command bar
-                    AppState::CommandBar {
-                        input,
-                        error_message,
-                    } => {
+                    AppState::CommandBar(command_bar) => {
                         match key.code {
                             KeyCode::Char(c) => {
-                                input.push(c);
-                                *error_message = None; // Clear error on typing
+                                command_bar.input.push(c);
+                                command_bar.cursor_position += 1;
+                                command_bar.error_message = None; // Clear error on typing
+                                command_bar.update_suggestions();
                             }
                             KeyCode::Backspace => {
-                                input.pop();
-                                *error_message = None;
+                                command_bar.input.pop();
+                                if command_bar.cursor_position > 0 {
+                                    command_bar.cursor_position -= 1;
+                                }
+                                command_bar.error_message = None;
+                                command_bar.update_suggestions();
                             }
                             _ => {}
                         }
@@ -283,18 +286,17 @@ impl App {
             }
 
             Message::SubmitCommand => {
-                if let AppState::CommandBar {
-                    input,
-                    error_message,
-                } = &mut self.state
-                {
-                    let input_clone = input.clone();
+                if let AppState::CommandBar(command_bar) = &mut self.state {
+                    let input_clone = command_bar.input.clone();
 
                     match crate::commands::CommandParser::parse(&input_clone) {
                         Ok(cmd) => {
                             // Clear input on successful parse
-                            *input = String::new();
-                            *error_message = None;
+                            command_bar.input = String::new();
+                            command_bar.cursor_position = 0;
+                            command_bar.error_message = None;
+                            command_bar.suggestions.clear();
+                            command_bar.selected_suggestion_index = None;
 
                             use crate::commands::Command;
                             match cmd {
@@ -339,9 +341,30 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            *error_message = Some(e.to_string());
+                            command_bar.error_message = Some(e.to_string());
                         }
                     }
+                }
+                UpdateResult::Continue
+            }
+
+            Message::SelectNextSuggestion => {
+                if let AppState::CommandBar(command_bar) = &mut self.state {
+                    command_bar.select_next_suggestion();
+                }
+                UpdateResult::Continue
+            }
+
+            Message::SelectPrevSuggestion => {
+                if let AppState::CommandBar(command_bar) = &mut self.state {
+                    command_bar.select_prev_suggestion();
+                }
+                UpdateResult::Continue
+            }
+
+            Message::AcceptSuggestion => {
+                if let AppState::CommandBar(command_bar) = &mut self.state {
+                    command_bar.accept_suggestion();
                 }
                 UpdateResult::Continue
             }
@@ -398,10 +421,9 @@ impl App {
                         UpdateResult::Action(Box::new(Action::BatchFetch(config.channels)))
                     }
                     Err(e) => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: Some(format!("Failed to load config: {}", e)),
-                        };
+                        let mut cmd_bar = crate::models::state::CommandBar::new();
+                        cmd_bar.error_message = Some(format!("Failed to load config: {}", e));
+                        self.state = AppState::CommandBar(cmd_bar);
                         UpdateResult::Continue
                     }
                 }
@@ -412,13 +434,12 @@ impl App {
                 match crate::config::Config::load() {
                     Ok(config) => {
                         if !config.llm.enabled {
-                            self.state = AppState::CommandBar {
-                                input: String::new(),
-                                error_message: Some(
-                                    "LLM digesting disabled in config.json (llm.enabled = false)"
-                                        .to_string(),
-                                ),
-                            };
+                            let mut cmd_bar = crate::models::state::CommandBar::new();
+                            cmd_bar.error_message = Some(
+                                "LLM digesting disabled in config.json (llm.enabled = false)"
+                                    .to_string(),
+                            );
+                            self.state = AppState::CommandBar(cmd_bar);
                             return UpdateResult::Continue;
                         }
 
@@ -448,10 +469,9 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: Some(format!("Failed to load config: {}", e)),
-                        };
+                        let mut cmd_bar = crate::models::state::CommandBar::new();
+                        cmd_bar.error_message = Some(format!("Failed to load config: {}", e));
+                        self.state = AppState::CommandBar(cmd_bar);
                         UpdateResult::Continue
                     }
                 }
@@ -484,13 +504,12 @@ impl App {
                     };
                 } else {
                     // Fallback if we're not in BatchProcessing state
-                    self.state = AppState::CommandBar {
-                        input: String::new(),
-                        error_message: Some(format!(
-                            "✓ Batch complete: {} transcript(s) cached. Use /list to view.",
-                            total_transcripts
-                        )),
-                    };
+                    let mut cmd_bar = crate::models::state::CommandBar::new();
+                    cmd_bar.error_message = Some(format!(
+                        "✓ Batch complete: {} transcript(s) cached. Use /list to view.",
+                        total_transcripts
+                    ));
+                    self.state = AppState::CommandBar(cmd_bar);
                 }
                 UpdateResult::Continue
             }
@@ -499,13 +518,12 @@ impl App {
                 match mode {
                     CmdDigestMode::All => {
                         if items.is_empty() {
-                            self.state = AppState::CommandBar {
-                                input: String::new(),
-                                error_message: Some(
-                                    "No undigested transcripts available. Use /batch to fetch first."
-                                        .to_string(),
-                                ),
-                            };
+                            let mut cmd_bar = crate::models::state::CommandBar::new();
+                            cmd_bar.error_message = Some(
+                                "No undigested transcripts available. Use /batch to fetch first."
+                                    .to_string(),
+                            );
+                            self.state = AppState::CommandBar(cmd_bar);
                             return UpdateResult::Continue;
                         }
                         let ids: Vec<String> = items.iter().map(|c| c.video_id.clone()).collect();
@@ -531,13 +549,12 @@ impl App {
                             .collect();
 
                         if retryable_items.is_empty() {
-                            self.state = AppState::CommandBar {
-                                input: String::new(),
-                                error_message: Some(
-                                    "No retryable transcripts available. Use /batch to fetch more."
-                                        .to_string(),
-                                ),
-                            };
+                            let mut cmd_bar = crate::models::state::CommandBar::new();
+                            cmd_bar.error_message = Some(
+                                "No retryable transcripts available. Use /batch to fetch more."
+                                    .to_string(),
+                            );
+                            self.state = AppState::CommandBar(cmd_bar);
                             return UpdateResult::Continue;
                         }
 
@@ -552,13 +569,11 @@ impl App {
                     CmdDigestMode::Force => {
                         // Force mode: show ALL transcripts, including successfully digested ones
                         if items.is_empty() {
-                            self.state = AppState::CommandBar {
-                                input: String::new(),
-                                error_message: Some(
-                                    "No transcripts available. Use /batch to fetch first."
-                                        .to_string(),
-                                ),
-                            };
+                            let mut cmd_bar = crate::models::state::CommandBar::new();
+                            cmd_bar.error_message = Some(
+                                "No transcripts available. Use /batch to fetch first.".to_string(),
+                            );
+                            self.state = AppState::CommandBar(cmd_bar);
                             return UpdateResult::Continue;
                         }
 
@@ -578,10 +593,9 @@ impl App {
                 if let AppState::DigestConfirm { ids, .. } = &self.state {
                     let ids_clone = ids.clone();
                     if ids_clone.is_empty() {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: Some("No transcripts to digest.".to_string()),
-                        };
+                        let mut cmd_bar = crate::models::state::CommandBar::new();
+                        cmd_bar.error_message = Some("No transcripts to digest.".to_string());
+                        self.state = AppState::CommandBar(cmd_bar);
                         return UpdateResult::Continue;
                     }
                     let total = ids_clone.len();
@@ -647,13 +661,12 @@ impl App {
             }
 
             Message::DigestComplete(processed) => {
-                self.state = AppState::CommandBar {
-                    input: String::new(),
-                    error_message: Some(format!(
-                        "✓ Digest complete: {} transcript(s) processed.",
-                        processed
-                    )),
-                };
+                let mut cmd_bar = crate::models::state::CommandBar::new();
+                cmd_bar.error_message = Some(format!(
+                    "✓ Digest complete: {} transcript(s) processed.",
+                    processed
+                ));
+                self.state = AppState::CommandBar(cmd_bar);
                 UpdateResult::Continue
             }
 
@@ -671,13 +684,12 @@ impl App {
             }
 
             Message::SummaryGenerationComplete { date } => {
-                self.state = AppState::CommandBar {
-                    input: String::new(),
-                    error_message: Some(format!(
-                        "✓ Summary generated for {}. Use /summary {} to view.",
-                        date, date
-                    )),
-                };
+                let mut cmd_bar = crate::models::state::CommandBar::new();
+                cmd_bar.error_message = Some(format!(
+                    "✓ Summary generated for {}. Use /summary {} to view.",
+                    date, date
+                ));
+                self.state = AppState::CommandBar(cmd_bar);
                 UpdateResult::Continue
             }
 
@@ -701,13 +713,10 @@ impl App {
                 count,
                 path,
             } => {
-                self.state = AppState::CommandBar {
-                    input: String::new(),
-                    error_message: Some(format!(
-                        "✓ Generated {} HTML report(s) in {}",
-                        count, path
-                    )),
-                };
+                let mut cmd_bar = crate::models::state::CommandBar::new();
+                cmd_bar.error_message =
+                    Some(format!("✓ Generated {} HTML report(s) in {}", count, path));
+                self.state = AppState::CommandBar(cmd_bar);
                 UpdateResult::Continue
             }
 
@@ -728,10 +737,9 @@ impl App {
                 } else {
                     "✓ Migration complete: all dates already in correct format".to_string()
                 };
-                self.state = AppState::CommandBar {
-                    input: String::new(),
-                    error_message: Some(message),
-                };
+                let mut cmd_bar = crate::models::state::CommandBar::new();
+                cmd_bar.error_message = Some(message);
+                self.state = AppState::CommandBar(cmd_bar);
                 UpdateResult::Continue
             }
 
@@ -759,10 +767,9 @@ impl App {
             }
 
             Message::ExportComplete { filename } => {
-                self.state = AppState::CommandBar {
-                    input: String::new(),
-                    error_message: Some(format!("✓ Exported to {}", filename)),
-                };
+                let mut cmd_bar = crate::models::state::CommandBar::new();
+                cmd_bar.error_message = Some(format!("✓ Exported to {}", filename));
+                self.state = AppState::CommandBar(cmd_bar);
                 UpdateResult::Continue
             }
 
@@ -819,27 +826,20 @@ impl App {
                     | AppState::Help
                     | AppState::ListCache { .. }
                     | AppState::Error { .. } => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: None,
-                        };
+                        self.state = AppState::CommandBar(crate::models::state::CommandBar::new());
                     }
                     AppState::BatchCompleted {
                         total_transcripts, ..
                     } => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: Some(format!(
-                                "✓ Batch complete: {} transcript(s) cached. Use /list to view.",
-                                total_transcripts
-                            )),
-                        };
+                        let mut cmd_bar = crate::models::state::CommandBar::new();
+                        cmd_bar.error_message = Some(format!(
+                            "✓ Batch complete: {} transcript(s) cached. Use /list to view.",
+                            total_transcripts
+                        ));
+                        self.state = AppState::CommandBar(cmd_bar);
                     }
                     AppState::ChannelInput { .. } => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: None,
-                        };
+                        self.state = AppState::CommandBar(crate::models::state::CommandBar::new());
                     }
                     AppState::VideoLimitSelection { .. } => {
                         self.state = AppState::ChannelInput {
@@ -847,10 +847,7 @@ impl App {
                         };
                     }
                     _ => {
-                        self.state = AppState::CommandBar {
-                            input: String::new(),
-                            error_message: None,
-                        };
+                        self.state = AppState::CommandBar(crate::models::state::CommandBar::new());
                     }
                 }
                 UpdateResult::Continue
@@ -1123,10 +1120,9 @@ impl App {
                 if results.is_empty() {
                     self.state = AppState::Error {
                         message: "No videos found in this channel.".to_string(),
-                        previous_state: Box::new(AppState::CommandBar {
-                            input: String::new(),
-                            error_message: None,
-                        }),
+                        previous_state: Box::new(AppState::CommandBar(
+                            crate::models::state::CommandBar::new(),
+                        )),
                     };
                 } else {
                     let video_items: Vec<(String, Option<String>)> = results
@@ -1153,22 +1149,20 @@ impl App {
                 if transcripts.is_empty() {
                     self.state = AppState::Error {
                         message: "Failed to fetch any transcripts. Videos may not have transcripts available.".to_string(),
-                        previous_state: Box::new(AppState::CommandBar {
-                            input: String::new(),
-                            error_message: None,
-                        }),
+                        previous_state: Box::new(AppState::CommandBar(
+                            crate::models::state::CommandBar::new(),
+                        )),
                     };
                 } else {
                     // Successfully fetched transcripts - they're now cached
                     // Return to command bar with success message
                     let count = transcripts.len();
-                    self.state = AppState::CommandBar {
-                        input: String::new(),
-                        error_message: Some(format!(
-                            "✓ Successfully cached {} transcript(s). Use /list to view.",
-                            count
-                        )),
-                    };
+                    let mut cmd_bar = crate::models::state::CommandBar::new();
+                    cmd_bar.error_message = Some(format!(
+                        "✓ Successfully cached {} transcript(s). Use /list to view.",
+                        count
+                    ));
+                    self.state = AppState::CommandBar(cmd_bar);
                 }
                 UpdateResult::Continue
             }

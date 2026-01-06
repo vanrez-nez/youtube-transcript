@@ -1,16 +1,65 @@
 // Command bar UI rendering
 // Renders the command bar, help screen, and cache list
 
+use crate::models::state::CommandBar;
 use ratatui::{
     layout::{Alignment, Constraint, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap},
     Frame,
 };
 
-/// Render the command bar at the bottom of the screen
-pub fn render_command_bar(f: &mut Frame, area: Rect, input: &str, error: Option<&str>) {
+/// Render the command bar at the bottom of the screen with autocomplete dropdown
+pub fn render_command_bar(
+    f: &mut Frame,
+    area: Rect,
+    input: &str,
+    error: Option<&str>,
+    command_bar: &CommandBar,
+) {
+    // Render suggestions dropdown if present
+    if !command_bar.suggestions.is_empty() {
+        let max_visible = 5.min(command_bar.suggestions.len());
+        let dropdown_height = max_visible as u16 + 2; // +2 for borders
+
+        let dropdown_area = Rect {
+            x: area.x,
+            y: area.y.saturating_sub(dropdown_height),
+            width: area.width,
+            height: dropdown_height,
+        };
+
+        let items: Vec<ListItem> = command_bar
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(idx, suggestion)| {
+                let style = if Some(idx) == command_bar.selected_suggestion_index {
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                ListItem::new(suggestion.clone()).style(style)
+            })
+            .collect();
+
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Suggestions ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .style(Style::default().bg(Color::Black));
+
+        f.render_widget(list, dropdown_area);
+    }
+
+    // Render command bar
     let (style, text) = if let Some(msg) = error {
         // Check if it's a success message (starts with ✓)
         let is_success = msg.starts_with('✓');
@@ -107,13 +156,32 @@ pub fn render_main_content(f: &mut Frame, area: Rect, _error: Option<&str>) {
         ]),
         Line::from(vec![
             Span::styled(
-                "/generate",
+                "/report",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" daily|all [date]"),
-            Span::raw("  Generate HTML reports"),
+            Span::raw("   Generate HTML reports"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "/migrate",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("               Migrate old date formats to ISO 8601"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "/export",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" [mode] [date]"),
+            Span::raw("    Export digests to markdown"),
         ]),
         Line::from(""),
         Line::from(vec![Span::styled(
@@ -229,7 +297,7 @@ pub fn render_help(f: &mut Frame, area: Rect) {
         Line::from("    /summary 2025-01-15"),
         Line::from(""),
         Line::from(vec![Span::styled(
-            "/generate <daily|all> [date]",
+            "/report <daily|all> [date]",
             Style::default().fg(Color::Green),
         )]),
         Line::from("  Generate HTML reports in ./reports/ directory"),
@@ -237,9 +305,35 @@ pub fn render_help(f: &mut Frame, area: Rect) {
         Line::from("  - all: Generate reports for all available dates"),
         Line::from("  Reports include entity summary and full digests"),
         Line::from("  Examples:"),
-        Line::from("    /generate daily"),
-        Line::from("    /generate daily 2025-12-18"),
-        Line::from("    /generate all"),
+        Line::from("    /report daily"),
+        Line::from("    /report daily 2025-12-18"),
+        Line::from("    /report all"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "/migrate",
+            Style::default().fg(Color::Green),
+        )]),
+        Line::from("  Migrate old date formats to ISO 8601"),
+        Line::from("  - Updates cached video upload_date fields"),
+        Line::from("  - Fetches correct timestamps from YouTube API"),
+        Line::from("  - Only updates videos with old format (YYYY-MM-DD)"),
+        Line::from("  Example:"),
+        Line::from("    /migrate"),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "/export [daily|weekly|monthly|all] [date]",
+            Style::default().fg(Color::Green),
+        )]),
+        Line::from("  Export digests to markdown files in ./exports/ directory"),
+        Line::from("  - daily [YYYY-MM-DD]: Export digests for a single day"),
+        Line::from("  - weekly [YYYY-MM-DD]: Export digests for week containing date"),
+        Line::from("  - monthly [YYYY-MM-DD]: Export digests for month containing date"),
+        Line::from("  - all: Export all available digests (default)"),
+        Line::from("  Examples:"),
+        Line::from("    /export"),
+        Line::from("    /export daily 2025-12-18"),
+        Line::from("    /export weekly 2025-12-18"),
+        Line::from("    /export all"),
         Line::from(""),
         Line::from(vec![Span::styled(
             "KEYBINDINGS",

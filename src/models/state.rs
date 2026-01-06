@@ -1,9 +1,80 @@
 // Application state enum
 // Each variant represents a different screen/mode in the TUI
 
+use crate::commands::CommandParser;
 use crate::models::{search::SearchResult, transcript::EnhancedTranscript};
 use ratatui::widgets::{ListState, TableState};
 use std::collections::HashSet;
+
+#[derive(Debug, Clone)]
+pub struct CommandBar {
+    pub input: String,
+    pub cursor_position: usize,
+    pub suggestions: Vec<String>,
+    pub selected_suggestion_index: Option<usize>,
+    pub error_message: Option<String>,
+}
+
+impl CommandBar {
+    pub fn new() -> Self {
+        Self {
+            input: String::new(),
+            cursor_position: 0,
+            suggestions: Vec::new(),
+            selected_suggestion_index: None,
+            error_message: None,
+        }
+    }
+
+    pub fn update_suggestions(&mut self) {
+        self.suggestions = CommandParser::suggest_commands(&self.input);
+        self.selected_suggestion_index = if self.suggestions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    pub fn select_next_suggestion(&mut self) {
+        if let Some(idx) = self.selected_suggestion_index {
+            if !self.suggestions.is_empty() {
+                self.selected_suggestion_index = Some((idx + 1) % self.suggestions.len());
+            }
+        }
+    }
+
+    pub fn select_prev_suggestion(&mut self) {
+        if let Some(idx) = self.selected_suggestion_index {
+            if !self.suggestions.is_empty() {
+                self.selected_suggestion_index = Some(if idx == 0 {
+                    self.suggestions.len() - 1
+                } else {
+                    idx - 1
+                });
+            }
+        }
+    }
+
+    pub fn accept_suggestion(&mut self) {
+        if let Some(idx) = self.selected_suggestion_index {
+            if let Some(suggestion) = self.suggestions.get(idx) {
+                // Extract just the command part (before " - ")
+                if let Some(cmd) = suggestion.split(" - ").next() {
+                    self.input = cmd.to_string();
+                    self.cursor_position = cmd.len();
+                    self.suggestions.clear();
+                    self.selected_suggestion_index = None;
+                }
+            }
+        }
+    }
+}
+
+impl Default for CommandBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ChannelStatus {
@@ -55,10 +126,7 @@ pub enum DigestMode {
 #[allow(dead_code)] // Some variants/fields planned for future phases
 pub enum AppState {
     // Command bar interface - default starting state
-    CommandBar {
-        input: String,
-        error_message: Option<String>,
-    },
+    CommandBar(CommandBar),
     // MainMenu {
     //     selected_index: usize, // 0 = Search Videos, 1 = Browse Channel
     // },

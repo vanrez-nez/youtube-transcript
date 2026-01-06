@@ -15,7 +15,7 @@ use ratatui::{
 
 pub fn render(app: &mut App, f: &mut Frame) {
     // Determine if we should show command bar or keybindings
-    let show_command_bar = matches!(app.state, AppState::CommandBar { .. });
+    let show_command_bar = matches!(app.state, AppState::CommandBar(_));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -27,11 +27,8 @@ pub fn render(app: &mut App, f: &mut Frame) {
 
     // Render main content based on current state
     match &mut app.state {
-        AppState::CommandBar {
-            input: _,
-            error_message,
-        } => {
-            command_bar::render_main_content(f, chunks[0], error_message.as_deref());
+        AppState::CommandBar(command_bar) => {
+            command_bar::render_main_content(f, chunks[0], command_bar.error_message.as_deref());
         }
         // AppState::MainMenu { selected_index } => {
         //     menu_view::render_main_menu(f, chunks[0], *selected_index);
@@ -147,12 +144,14 @@ pub fn render(app: &mut App, f: &mut Frame) {
 
     // Render bottom bar
     if show_command_bar {
-        if let AppState::CommandBar {
-            input,
-            error_message,
-        } = &app.state
-        {
-            command_bar::render_command_bar(f, chunks[1], input, error_message.as_deref());
+        if let AppState::CommandBar(command_bar) = &app.state {
+            command_bar::render_command_bar(
+                f,
+                chunks[1],
+                &command_bar.input,
+                command_bar.error_message.as_deref(),
+                command_bar,
+            );
         }
     } else {
         status_bar::render(f, chunks[1], &app.state);
